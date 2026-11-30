@@ -24,6 +24,22 @@ software_versions.md       R, Python and tool versions
 
 ---
 
+## Getting the data
+
+The processed objects and input tables in `data/` are not stored in this repository. They are deposited on Zenodo: [10.5281/zenodo.24449881](https://doi.org/10.5281/zenodo.24449881).
+
+The record is one archive, `mm2025_data.tar.gz` (8.3 GB; about 19 GB unpacked, 100 files). Download it and extract it in the root of this repository, so that `data/` sits next to `scripts/`:
+
+```bash
+git clone https://github.com/ChenLaboratory/BsAb_MM.git
+cd BsAb_MM
+tar -xzf /path/to/mm2025_data.tar.gz
+```
+
+To check the download, the SHA-256 of `mm2025_data.tar.gz` is `36edac5925c292654fc0d74666b94d9e7bb3ec0a2d78f50c2d3ffd3213d2ee67` (`sha256sum mm2025_data.tar.gz`).
+
+---
+
 ## Sample and cohort naming
 
 The four non-transplant control sections were called `WT_*` (cohort `ROSA_WT`) in the raw-data folders and in the working files. In this package they are renamed **NT** (non-transplant), and the cohort labels follow the time points. The new names are used in every table, object, script and figure here.

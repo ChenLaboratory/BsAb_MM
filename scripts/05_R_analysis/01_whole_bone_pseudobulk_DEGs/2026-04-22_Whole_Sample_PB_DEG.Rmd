@@ -1,0 +1,840 @@
+---
+title: "2026-04-22_Whole_Sample_PB_DEGs"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: show
+    theme: yeti
+    highlight: tango
+    number_sections: true
+    self_contained: true
+    df_print: paged
+date: "2026-04-22"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+## Data root = the folder holding data/ and scripts/. Set MM_ROOT, or run from anywhere inside it.
+proj_root <- Sys.getenv("MM_ROOT", unset = "")
+if (!nzchar(proj_root)) {
+  proj_root <- normalizePath(getwd())
+  while (!file.exists(file.path(proj_root, "data", "Sample_Meta.txt")) && dirname(proj_root) != proj_root)
+    proj_root <- dirname(proj_root)
+}
+if (!file.exists(file.path(proj_root, "data", "Sample_Meta.txt")))
+  stop("Data root not found. Set MM_ROOT to the folder that contains data/ and scripts/.")
+knitr::opts_knit$set(root.dir = proj_root)
+.libPaths("/vast/projects/CDFC/rlyu/Projects/Mouse_Myeloma_2025/renvs/")
+suppressPackageStartupMessages({
+    library(SingleCellExperiment)
+    library(SpatialExperiment)
+    library(ggplot2)
+    library(Seurat)
+    library(edgeR)
+    library(dplyr)
+    library(limma)
+    library(workflowr)
+    library(parallel)
+    library(doParallel)
+    library(foreach)
+    library(data.table)
+    library(ComplexHeatmap)
+})
+```
+
+## Generate dge_merged aggregating all cells' PB matrix
+
+
+sample-level pseudobulk count:
+`data/01_all_cells/pb_alljoin_4batches_proseg_xenium_filtered_clustered_meta_added.counts.csv`
+
+
+
+```{r}
+count_df <- read.csv("data/01_all_cells/pb_alljoin_4batches_proseg_xenium_filtered_clustered_meta_added.counts.csv",row.names = 'X')
+dim(count_df)
+head(count_df)
+```
+
+```{r}
+all_genes <- colnames(count_df)
+sample_df <- read.csv("data/01_all_cells/pb_alljoin_4batches_proseg_xenium_filtered_clustered_meta_added.obs.csv",row.names = 'X')
+```
+
+## Construct DGEList
+
+```{r}
+all_genes <- colnames(count_df)
+# Merge counts
+all_counts <- as.matrix(count_df)
+# Create a new DGEList
+dge_merged <- DGEList(counts = t(all_counts), 
+                      genes = all_genes,
+                      samples = sample_df)
+
+```
+## Sample names
+
+```{r}
+colnames(dge_merged) <- rownames(dge_merged$samples)
+```
+
+```{r}
+dge_merged
+```
+
+
+
+```{r}
+sample_meta <- read.table("data/Sample_Meta.txt", header = TRUE)
+
+```
+
+```{r}
+dge_merged$samples[1:4,]
+```
+
+```{r}
+library(edgeR)
+library(ggplot2)
+library(reshape2)
+
+# 1️⃣ Compute log-CPM values
+logCPM <- cpm(dge_merged, log = TRUE)
+
+# 2️⃣ Convert to a long data frame for ggplot
+logCPM_df <- as.data.frame(logCPM)
+logCPM_df$Gene <- rownames(logCPM_df)
+
+logCPM_long <- reshape2::melt(logCPM_df, 
+                              id.vars = "Gene",
+                              variable.name = "Sample",
+                              value.name = "logCPM")
+
+logCPM_long %>% 
+  mutate(Cohort = dge_merged$samples[logCPM_long$Sample,"Cohort"]) %>%
+  ggplot( aes(x = logCPM, color = Sample)) +
+  geom_density(size = 0.8) +
+  labs(
+    title = "Density of log-CPM gene expression",
+    x = "log2(CPM)",
+    y = "Density"
+  ) + facet_wrap(.~Cohort) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none")
+```
+
+
+```{r}
+summary(dge_merged$samples$lib.size)
+```
+
+### Lib.Size and n.cells
+
+```{r}
+dge_merged$samples %>% head(2)
+```
+
+
+```{r}
+dge_merged$samples$BatchID <- sample_meta$BatchID[match(dge_merged$samples$SampleName,
+                                                        sample_meta$SampleName)]
+```
+
+
+
+
+```{r}
+color_table <- read.csv("data/grand_color_table.csv")
+color_dict <- color_table$hex_code
+names(color_dict) <- color_table$label_name
+```
+
+
+
+```{r}
+library(edgeR)
+library(ggplot2)
+library(reshape2)
+
+```
+
+## Cxcl12 and other genes expression in whole sample
+
+```{r,fig.width=22,fig.height=20}
+selected_genes_plot <- list()
+for(gene in c("Cxcl12","Stab2","Cdh5","Plvap","Cd34","Emcn","Pecam1",
+              "Egfl7","Kdr","Lepr",'Podxl')){
+ # For the raw DGEList
+cpm_raw <- cpm(dge_merged,log = TRUE)[gene, ]
+meta_raw <- dge_merged$samples
+
+# Combine into a tidy data frame
+expr_df <- data.frame(
+  Sample = rownames(meta_raw),
+  Cohort = meta_raw$Cohort,
+  CPM = cpm_raw
+)
+
+
+  p_box <- expr_df %>% 
+    mutate(roi = dge_merged$samples$plasma_t_cells_roi[match(rownames(expr_df),
+                                                             rownames(dge_merged$samples))],
+           n_cells =  dge_merged$samples$n.cells[match(rownames(expr_df),
+                                                       rownames(dge_merged$samples))]) %>%
+    dplyr::mutate(
+      Cohort = factor(Cohort, levels = c( "Day_3_KLH",
+                                          "Day_6_KLH", "Day_24_KLH",
+                                          "Day_3_BCMA", "Day_6_BCMA",
+                                          "Day_24_BCMA","NT"
+      ))) %>%
+    ggplot() +
+    geom_boxplot(aes(x = Cohort, y = CPM, fill = Cohort),width = 0.7, color = "black") +
+    geom_jitter(aes(x = Cohort, y = CPM),height = 0, size = 5,width = 0.2) +  # show individual samples
+    labs(
+      title = paste("Expression of", gene, "whole sample"),
+      x = "Cohort",
+      y = "logCPM"
+    ) +
+    scale_fill_manual(values = color_dict) +  # custom colors
+    theme_minimal(base_size = 14) +
+    theme(
+      legend.position = "none",
+      plot.title = element_text(face = "bold", hjust = 0.5),
+      axis.text.x = element_text(angle=45)
+    )
+selected_genes_plot[[gene]] <- p_box
+}
+
+gridExtra::marrangeGrob(selected_genes_plot,ncol=3,nrow = 4)
+```
+
+
+##  MDS plots 
+
+```{r,fig.width=14,fig.height=6}
+suppressPackageStartupMessages({library(edgeR)
+library(ggplot2)
+library(dplyr)
+library(patchwork)  # for arranging plots
+library(ggrepel)
+library(edgeR)
+library(ggplot2)
+library(dplyr)
+library(patchwork)   # for arranging plots
+library(ggrepel)     # for better text placement
+})
+# helper function to extract MDS data
+get_mds_data <- function(dge, top, dims = c(1,2)) {
+  mds <- plotMDS(dge, top=top, dim=dims, plot=FALSE)
+  df <- data.frame(
+    Sample = rownames(dge$samples),
+    x = mds$x,
+    y = mds$y,
+    Cohort = dge$samples$Cohort,
+    bone_type =sample_meta$Bone[match((dge$samples$SampleName),sample_meta$SampleName)],
+    BatchID = sample_meta$BatchID[match((dge$samples$SampleName),sample_meta$SampleName)]
+  )
+  return(df)
+}
+
+# function to plot with ggplot + ggrepel
+plot_mds_gg <- function(df, title, dims=c(1,2)) {
+  ggplot(df, aes(x=x, y=y, fill=Cohort, label=Sample)) +
+    geom_point(size=5,shape=21,color='black') +
+    geom_text_repel(size=3, max.overlaps=30, show.legend=FALSE) +
+    theme_classic(base_size = 14) +
+    labs(
+      title=title,
+      x=paste0("Dimension ", dims[1]),
+      y=paste0("Dimension ", dims[2])
+    ) +
+    theme(legend.position="bottom")+
+    scale_fill_manual(values=color_dict)
+}
+
+# generate data
+
+
+df5 <- get_mds_data(dge_merged, top=500, dims=c(1,2))
+df6 <- get_mds_data(dge_merged, top=500, dims=c(3,4))
+
+# generate ggplots
+
+
+p5 <- plot_mds_gg(df5, "(Dim 1 vs 2)", dims=c(1,2))
+p6 <- plot_mds_gg(df6, "(Dim 3 vs 4)", dims=c(3,4))
+
+# arrange in 3x2 layout
+p_mds =  (p5 | p6)
+p_mds
+```
+
+
+```{r,fig.width=18,fig.height=6}
+
+# function to plot with ggplot + ggrepel
+plot_mds_gg <- function(df, title, dims=c(1,2)) {
+  ggplot(df, aes(x=x, y=y, fill=Cohort,label=Sample)) +
+    geom_point(size=5,shape=21,color='black') +
+    geom_text_repel(size=3, max.overlaps=30, show.legend=FALSE) +
+    theme_classic(base_size = 12) +
+    labs(
+      title=title,
+      x=paste0("Dimension ", dims[1]),
+      y=paste0("Dimension ", dims[2])
+    ) +
+    theme(legend.position="bottom")+
+    scale_fill_manual(values=color_dict)
+}
+
+# generate data
+
+df5 <- get_mds_data(dge_merged, top=500, dims=c(1,2))
+df6 <- get_mds_data(dge_merged, top=500, dims=c(3,4))
+
+# generate ggplots
+
+p5 <- plot_mds_gg(df5, "BatchID (Dim 1 vs 2)", dims=c(1,2))
+p6 <- plot_mds_gg(df6, "BatchID (Dim 3 vs 4)", dims=c(3,4))
+
+# arrange in 3x2 layout
+p_mds = (p5 | p6)
+p_mds
+```
+
+```{r,fig.width=18,fig.height=6}
+
+# function to plot with ggplot + ggrepel
+plot_mds_gg <- function(df, title, dims=c(1,2)) {
+  ggplot(df, aes(x=x, y=y, color=BatchID,label=paste0(BatchID))) +
+    geom_point(size=5,shape=21,color='black') +
+    geom_text_repel(size=3, max.overlaps=30, show.legend=FALSE) +
+    theme_classic(base_size = 12) +
+    labs(
+      title=title,
+      x=paste0("Dimension ", dims[1]),
+      y=paste0("Dimension ", dims[2])
+    ) +
+    theme(legend.position="bottom")
+}
+
+# generate data
+
+df5 <- get_mds_data(dge_merged, top=500, dims=c(1,2))
+df6 <- get_mds_data(dge_merged, top=500, dims=c(3,4))
+
+# generate ggplots
+
+p5 <- plot_mds_gg(df5, "BatchID (Dim 1 vs 2)", dims=c(1,2))
+p6 <- plot_mds_gg(df6, "BatchID (Dim 3 vs 4)", dims=c(3,4))
+
+# arrange in 3x2 layout
+p_mds = (p5 | p6)
+p_mds
+```
+
+```{r,fig.width=18,fig.height=6}
+
+# function to plot with ggplot + ggrepel
+plot_mds_gg <- function(df, title, dims=c(1,2)) {
+  ggplot(df, aes(x=x, y=y, color=bone_type, label=paste0(bone_type))) +
+    geom_point(size=3) +
+    geom_text_repel(size=5, max.overlaps=30, show.legend=FALSE) +
+    theme_classic(base_size = 12) +
+    labs(
+      title=title,
+      x=paste0("Dimension ", dims[1]),
+      y=paste0("Dimension ", dims[2])
+    ) +
+    theme(legend.position="bottom")
+}
+
+# generate data
+
+df5 <- get_mds_data(dge_merged, top=500, dims=c(1,2))
+df6 <- get_mds_data(dge_merged, top=500, dims=c(3,4))
+
+# generate ggplots
+
+p5 <- plot_mds_gg(df5, "Bone type (Dim 1 vs 2)", dims=c(1,2))
+p6 <- plot_mds_gg(df6, "Bone type (Dim 3 vs 4)", dims=c(3,4))
+
+# arrange in 3x2 layout
+p_mds =(p5 | p6)
+p_mds
+```
+
+```{r,fig.width=18,fig.height=6}
+
+# function to plot with ggplot + ggrepel
+plot_mds_gg <- function(df, title, dims=c(1,2)) {
+  ggplot(df, aes(x=x, y=y, fill=Cohort, label=paste0(Cohort))) +
+    geom_point(size=5,shape = 21,color='black') +
+    geom_text_repel(size=3, max.overlaps=30, show.legend=FALSE) +
+    scale_fill_manual(values=color_dict)+
+    theme_classic(base_size = 15) +
+    labs(
+      title=title,
+      x=paste0("Dimension ", dims[1]),
+      y=paste0("Dimension ", dims[2])
+    ) +
+    theme(legend.position="bottom")
+}
+
+# generate data
+
+df5 <- get_mds_data(dge_merged, top=500, dims=c(1,2))
+df6 <- get_mds_data(dge_merged, top=500, dims=c(3,4))
+
+# generate ggplots
+
+p5 <- plot_mds_gg(df5, "Cohort (Dim 1 vs 2)", dims=c(1,2))
+p6 <- plot_mds_gg(df6, "Cohort (Dim 3 vs 4)", dims=c(3,4))
+
+# arrange in 3x2 layout
+p_mds =(p5 | p6)
+p_mds
+```
+
+```{r}
+outdir = "figures/20260422_out/whole_sample/"
+dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+
+ggsave(file.path(outdir,"whole_sample_mds.pdf"),p5,width = 8,height = 6)
+```
+
+
+
+
+## Classical MDS
+
+```{r,fig.width=15,fig.height=15,dpi=300}
+par(mfrow=c(2,2))
+
+plotMDS(dge_merged,top = 500,
+        labels=dge_merged$samples$Cohort, 
+        col=color_dict[dge_merged$samples$Cohort], 
+        dim=c(1,2),cex = 2)
+
+plotMDS(dge_merged,top = 500,
+        labels=rownames(dge_merged$samples), 
+        col=color_dict[dge_merged$samples$Cohort], 
+        dim=c(1,2),cex = 2)
+
+plotMDS(dge_merged,top = 500,
+        labels=sample_meta$Bone[match(dge_merged$samples$SampleName,
+                                      sample_meta$SampleName)], 
+        col=color_dict[dge_merged$samples$Cohort], 
+        dim=c(1,2),cex = 2)
+
+plotMDS(dge_merged,top = 500,
+        labels=sample_meta$BatchID[match(dge_merged$samples$SampleName,
+                                         sample_meta$SampleName)], 
+        col=color_dict[dge_merged$samples$Cohort], 
+        dim=c(1,2),cex = 2)
+```
+
+## Set up design and compare ROIs in cohorts
+
+```{r}
+design <- model.matrix(~ 0 + Cohort, data = dge_merged$samples)
+design[1:3,1:3]
+
+```
+
+
+Number of replicates per cohort group:
+
+```{r}
+colSums(design)
+```
+
+
+
+```{r}
+contr <- makeContrasts(
+    Day_3_KLH_vs_NT = CohortDay_3_KLH - CohortNT, 
+    Day_3_BCMA_vs_NT = CohortDay_3_BCMA - CohortNT, 
+    Day_6_KLH_vs_NT = CohortDay_6_KLH - CohortNT,
+    Day_6_BCMA_vs_NT = CohortDay_6_BCMA - CohortNT,
+    "Day_24_KLH_vs_NT" = CohortDay_24_KLH - CohortNT,
+    "Day_24_BCMA_vs_NT" = CohortDay_24_BCMA - CohortNT,
+    
+    
+    Day_3_BCMA_vs_Day_3_KLH = CohortDay_3_BCMA - CohortDay_3_KLH,
+    Day_6_BCMA_vs_Day_6_KLH = CohortDay_6_BCMA - CohortDay_6_KLH,
+    "Day_24_BCMA_vs_Day_24_KLH" = CohortDay_24_BCMA - CohortDay_24_KLH,
+   
+    Day_6_KLH_vs_Day_3_KLH = CohortDay_6_KLH - CohortDay_3_KLH,
+    "Day_24_KLH_vs_Day_6_KLH" = CohortDay_24_KLH - CohortDay_6_KLH,
+    "Day_24_KLH_vs_Day_3_KLH" = CohortDay_24_KLH - CohortDay_3_KLH,
+    
+    Day_6_BCMA_vs_Day_3_BCMA = CohortDay_6_BCMA - CohortDay_3_BCMA,
+    "Day_24_BCMA_vs_Day_6_BCMA" = CohortDay_24_BCMA - CohortDay_6_BCMA,
+    "Day_24_BCMA_vs_Day_3_BCMA" = CohortDay_24_BCMA - CohortDay_3_BCMA,
+  
+
+    levels = design
+)
+contr
+
+```
+
+```{r}
+## tissues from the same mouse. controlled by the blocking factor.
+fit <- voomLmFit(dge_merged, design, 
+                 sample.weights = TRUE,
+                 block = factor(gsub("\\D", "", dge_merged$samples$SampleName)), 
+                 plot = TRUE, normalize.method = "none",prior.n = 0)
+fit <- contrasts.fit(fit, contrasts = contr)
+fit <- eBayes(fit, robust = TRUE)
+
+# Save core model objects for standalone replot/testing scripts
+replot_data_dir <- file.path(outdir, "replot_data")
+dir.create(replot_data_dir, recursive = TRUE, showWarnings = FALSE)
+
+replot_objects <- list(
+  dge_merged = dge_merged,
+  fit = fit,
+  design = design,
+  contr = contr,
+  samples = dge_merged$samples
+)
+
+saveRDS(replot_objects, file = file.path(replot_data_dir, "replot_objects_all.rds"))
+saveRDS(dge_merged, file = file.path(replot_data_dir, "dge_merged.rds"))
+saveRDS(fit, file = file.path(replot_data_dir, "fit_ebayes.rds"))
+saveRDS(design, file = file.path(replot_data_dir, "design_matrix.rds"))
+saveRDS(contr, file = file.path(replot_data_dir, "contrast_matrix.rds"))
+saveRDS(dge_merged$samples, file = file.path(replot_data_dir, "sample_metadata.rds"))
+
+
+summary(fit$df.prior)
+summary(fit$sigma)
+summary(decideTests(fit,p.value = 0.05))
+
+```
+
+
+```{r,fig.width=12,fig.height=6}
+dt <- summary(decideTests(fit,p.value = 0.05))
+
+library(ggplot2)
+library(reshape2)
+
+df <- as.data.frame(dt)
+df$Regulation <- rownames(df)
+p_summary <- ggplot(df, aes(x=Var2, y=Freq, fill=Var1)) +
+  geom_bar(stat="identity", position="dodge") +
+  theme_bw(base_size = 15) +
+  theme(axis.text.x = element_text(angle=90, hjust=1, vjust=1),
+        axis.text = element_text(colour = "black")) +
+  labs(title="Differential Expression Summary", y="Number of Genes",x='')+
+  scale_fill_manual(values=c("Up"="red",
+                             "NotSig" = "grey",
+                             "Down"="blue"),name='Regulation')
+
+p_summary
+```
+
+
+```{r}
+colnames(fit$coefficients)
+```
+
+## Volcano 
+
+```{r}
+p_list <-  {}
+for (coef in colnames(fit$coefficients)){
+  topRes_rep <- topTable(fit, coef = coef, number = Inf)
+  res <- topRes_rep
+
+# Create a column for significance
+res <- res %>%
+  mutate(
+    sig = case_when(
+      adj.P.Val < 0.05 & logFC > 0  ~ "UpSig",       # significantly upregulated
+      adj.P.Val < 0.05 & logFC < 0 ~ "DownSig",     # significantly downregulated
+      TRUE                          ~ "Not Sig"      # not significant
+    )
+  )
+
+  top_genes <- res %>%
+    filter(sig != "Not Sig") %>%
+    arrange(adj.P.Val) %>%
+    dplyr::slice(1:15)
+  
+ p_list[[coef]] <- ggplot(res, aes(x = logFC, y = -log10(adj.P.Val), color = sig)) +
+    geom_point(alpha = 0.6, size = 1.5) +
+    scale_color_manual(
+      values = c("UpSig" = "red", 
+                 "Not Sig" = "grey",
+                 "DownSig" = 'blue')) +
+    geom_vline(xintercept = c(-1, 1),
+               linetype = "dashed", color = "blue") +
+    geom_hline(yintercept = -log10(0.05), 
+               linetype = "dashed", color = "red") +
+    ggrepel::geom_label_repel(
+      data = top_genes,
+              aes(label = genes),
+              vjust = -0.5,
+      hjust = 0.5, size = 5) +
+    labs(
+      title = coef,
+      x = "log2 Fold Change",
+      y = "-log10(adj.P.Val)"
+    ) +
+    theme_minimal(base_size = 15)
+}
+```
+
+
+```{r}
+dir.create(
+  outdir,recursive = TRUE, showWarnings = FALSE
+)
+p_list <-  {}
+for (coef in colnames(fit$coefficients)){
+  topRes_rep <- topTable(fit, coef = coef, number = Inf)
+  res <- topRes_rep
+
+  # Create a column for significance
+  res <- res %>%
+    mutate(
+      sig = case_when(
+        adj.P.Val < 0.05 & logFC > 0.5  ~ "UpSig",       # significantly upregulated
+        adj.P.Val < 0.05 & logFC < -0.5 ~ "DownSig",     # significantly downregulated
+        TRUE                          ~ "Not Sig"      # not significant
+      )
+    )
+
+  top_genes <- res %>%
+    filter(sig != "Not Sig") %>%
+    group_by(sign = if_else(logFC > 0, "Up", "Down")) %>%
+    arrange(adj.P.Val, .by_group = TRUE) %>%
+    slice_head(n = 15) %>%
+    ungroup()
+  # Export all FDR-significant genes without imposing a logFC threshold.
+  # This matches the gene-selection rule used for the heatmaps below.
+  res %>%
+    filter(adj.P.Val < 0.05) %>%
+    mutate(
+      sig = if_else(logFC > 0, "UpSig", "DownSig")
+    ) %>%
+    write.csv(
+      paste0(
+        outdir,"degs_whole_sample_pb_treatment_and_time_",
+        coef,".csv")
+    )
+  p_list[[coef]] <- ggplot(res, 
+                         aes(x = AveExpr, y = logFC, size=-log10(adj.P.Val),
+                             color = sig)) +
+    geom_point() +
+       ggrepel::geom_label_repel(
+      data = top_genes,
+              aes(label = genes),
+              vjust = -0.5,
+      hjust = 0.5, size = 5) + 
+   geom_hline(yintercept = c(-0.5, 0.5),
+               linetype = "dashed", color = "blue") +
+    labs(title = coef, x = "Average Expression", 
+         y = "log2 Fold Change")+ scale_color_manual(
+      values = c("UpSig" = "red", 
+                 "Not Sig" = "grey",
+                 "DownSig" = 'blue')) +
+    theme_minimal(base_size = 15)
+}
+```
+
+```{r,fig.width=20,fig.height=18}
+pdf(file.path(outdir,"degs_whole_sample_pb_treatment_and_time_MA.pdf"),
+    width = 18,height = 18)
+print(gridExtra::marrangeGrob(p_list, nrow=2, ncol=2))
+dev.off()
+
+print(gridExtra::marrangeGrob(p_list, nrow=2, ncol=2))
+
+
+ggsave(file.path(outdir,"degs_summary.pdf"),p_summary,
+    width = 10,height = 8)
+
+```
+
+## UpSet plots
+
+Showing the number of unique DEGs and shared DEGs in the test results. 
+
+
+```{r,fig.width=18,fig.height=5}
+# Load required libraries
+suppressPackageStartupMessages({
+  library(limma)
+library(dplyr)
+library(ComplexHeatmap)
+})
+p_list_up <- list()
+p_list_down <- list()
+
+for (coef in colnames(fit$coefficients)) {
+  topRes_rep <- topTable(fit, coef = coef, number = Inf)
+  res <- topRes_rep %>%
+    mutate(
+      sig = case_when(
+        adj.P.Val < 0.05 & logFC > 0  ~ "UpSig",
+        adj.P.Val < 0.05 & logFC < 0  ~ "DownSig",
+        TRUE                          ~ "NotSig"
+      )
+    )
+  p_list_up[[coef]] <- rownames(res[res$sig == "UpSig", ])
+  p_list_down[[coef]] <- rownames(res[res$sig == "DownSig", ])
+}
+
+# Make two plots
+combined_list <- sapply(names(p_list_up), function(x){
+  c(p_list_up[[x]],p_list_down[[x]])
+})
+p1 = UpSet(make_comb_mat(p_list_up), top_annotation = upset_top_annotation(make_comb_mat(p_list_up)),
+        column_title = "Up DEGs")
+p2 = UpSet(make_comb_mat(p_list_down), top_annotation = upset_top_annotation(make_comb_mat(p_list_down)),
+        column_title = "Down DEGs")
+p3 = UpSet(make_comb_mat(combined_list), top_annotation = upset_top_annotation(make_comb_mat(combined_list)),
+      column_title = "All DEGs")
+
+pdf(file.path(outdir,"upset.pdf"),width = 22,height = 8)
+print(p3 + p1 + p2)
+dev.off()
+print(p3 + p1 + p2)
+
+```
+
+
+## Heatmaps
+
+```{r}
+suppressPackageStartupMessages({
+  library(ComplexHeatmap)
+  library(circlize) 
+})  # for color mapping
+p_list <- list()
+heatmap_data_list <- list()
+heatmap_data_dir <- file.path(outdir, "heatmap_data")
+dir.create(heatmap_data_dir, recursive = TRUE, showWarnings = FALSE)
+
+for (coef in colnames(fit$coefficients)) {
+  topRes_rep <- topTable(fit, coef = coef, number = Inf)
+  res <- topRes_rep %>%
+    mutate(
+      sig = case_when(
+        adj.P.Val < 0.05 & logFC > 0  ~ "UpSig",
+        adj.P.Val < 0.05 & logFC < 0 ~ "DownSig",
+        TRUE                          ~ "Not Sig"
+      )
+    )
+  
+  # Select top all DEGs (both Up and Down)
+  top_genes <- res %>%
+    filter(sig != "Not Sig") %>%
+    arrange(adj.P.Val) %>%
+    dplyr::slice(1:80) %>%
+    pull(genes)   # assumes you have a "genes" column
+  
+   if(length(top_genes) >1){
+
+  # Extract expression values (from your expression matrix)
+  mat <- fit$E$E[top_genes, , drop = FALSE]   # rows = genes, cols = samples
+  
+  # Row z-score scaling
+  mat_scaled <- t(scale(t(mat)))
+  relevant_cohorts <-  names(contr[,coef])[contr[,coef]!=0]
+  select_cols <- fit$targets$Cohort %in% gsub("Cohort","",relevant_cohorts)
+  mat <- mat[, select_cols, drop = FALSE]
+  mat_scaled <- mat_scaled[,select_cols, drop = FALSE]
+  mat_scaled <- mat_scaled[rowSums(is.na(mat_scaled)) == 0, , drop = FALSE]
+  mat <- mat[rownames(mat_scaled), , drop = FALSE]
+  # Define colors
+  col_fun <- colorRamp2(c(-2, 0, 2), c("blue", "white", "red"))
+  
+  # Build annotation dataframe (remove SampleName if it's unique per sample)
+  annotation_df <- dge_merged$samples[select_cols, c("Cohort", "SampleName"), drop = FALSE]
+  annotation_df <- annotation_df[colnames(mat_scaled), , drop = FALSE]
+  annotation_colors <- list(
+    Cohort = color_dict[unique(annotation_df$Cohort)],
+    SampleName = color_dict[unique(annotation_df$SampleName)]
+  )
+  
+  ha <- HeatmapAnnotation(
+    df = annotation_df,
+    col = annotation_colors
+  )
+  
+  # Build heatmap
+    ht <- Heatmap(
+    mat_scaled,
+    name = "Z-score",
+    top_annotation = ha,
+    col = col_fun,
+    cluster_rows = TRUE,
+    cluster_columns = TRUE,
+    show_row_names = TRUE,
+    show_column_names = TRUE,
+    column_title = coef,
+    #column_split = annotation_df$Cohort,
+    column_names_gp = gpar(fontsize =10),
+    row_names_gp = gpar(fontsize = 10),
+    width = ncol(mat_scaled)*0.8,
+    height = length(top_genes)/80 * 18,
+  )
+  
+  heatmap_data_list[[coef]] <- list(
+    coef = coef,
+    top_table = res,
+    top_genes = top_genes,
+    relevant_cohorts = gsub("Cohort", "", relevant_cohorts),
+    matrix_unscaled = mat,
+    matrix_scaled = mat_scaled,
+    annotation = annotation_df,
+    annotation_colors = annotation_colors,
+    heatmap_colors = list(
+      breaks = c(-2, 0, 2),
+      colors = c("blue", "white", "red")
+    )
+  )
+  coef_file <- gsub("[^A-Za-z0-9._-]", "_", coef)
+  saveRDS(
+    heatmap_data_list[[coef]],
+    file = file.path(heatmap_data_dir, paste0("heatmap_data_", coef_file, ".rds"))
+  )
+  
+  # Save each heatmap object
+  p_list[[coef]] <- ht
+  }
+}
+
+saveRDS(
+  heatmap_data_list,
+  file = file.path(heatmap_data_dir, "heatmap_data_all_contrasts.rds")
+)
+
+
+```
+
+
+```{r}
+pdf(file.path(outdir,"degs_whole_sample_pb_treatment_and_time.pdf"),
+    width =6,
+    height = 18)
+for(ht in p_list){
+  draw(ht)
+}
+
+dev.off()
+```
+
+```{r,fig.width=6,fig.height=14}
+p_list
+```
+

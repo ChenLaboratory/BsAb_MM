@@ -1,0 +1,356 @@
+---
+title: "2026-05-13_quasi_bin_fit_celltype_prop_cd4_split_Stroma_fix_msc_plasma"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: show
+    theme: yeti
+    highlight: tango
+    number_sections: true
+    self_contained: true
+    df_print: paged
+date: "2026-05-13"
+---
+
+Whole-tissue proportion plots only, from `2026-05-13_quasi_bin_fit_celltype_prop_cd4_split_Stroma_fix_msc_plasma.Rmd`.
+
+Quasi-binomial tests use `diffProp` from `code/20251218_quasi_binomial_cell_type_proportion.R`.
+
+Notes: Cd3_Mix_red_cell → NK;
+MSC_plasma in stroma;
+Mac_stroma kept for now;
+Tcells_Mix_myeloid / Tcells_Mix_stroma and Cd8_High_cl9_mix_myeloid (1671) were removed in the upstream labels.
+
+```{r setup, message=FALSE}
+suppressPackageStartupMessages({
+  library(readr)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(ggpubr)
+  library(limma)
+  library(reshape2)
+})
+
+## Data root = the folder holding data/ and scripts/. Set MM_ROOT, or run from anywhere inside it.
+proj_root <- Sys.getenv("MM_ROOT", unset = "")
+if (!nzchar(proj_root)) {
+  proj_root <- normalizePath(getwd())
+  while (!file.exists(file.path(proj_root, "data", "Sample_Meta.txt")) && dirname(proj_root) != proj_root)
+    proj_root <- dirname(proj_root)
+}
+if (!file.exists(file.path(proj_root, "data", "Sample_Meta.txt")))
+  stop("Data root not found. Set MM_ROOT to the folder that contains data/ and scripts/.")
+
+source(file.path(
+  proj_root,
+  "scripts/05_R_analysis/03_celltype_composition_tests/20251218_quasi_binomial_cell_type_proportion.R"
+))
+
+cohort_levels <- c(
+   "NT",
+   "Day_3_KLH","Day_3_BCMA", 
+   "Day_6_KLH", "Day_6_BCMA", 
+   "Day_24_KLH", "Day_24_BCMA" 
+ 
+)
+
+color_df <- readr::read_csv(file.path(proj_root, "data/grand_color_table.csv"))
+color_dict <- color_df$hex_code
+names(color_dict) <- color_df$label_name
+
+out_dir <- file.path(proj_root, "figures", "2026_05_11_outs")
+if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
+
+save_pdf_plot <- function(plot_obj, filename, width = 12, height = 10) {
+  ggplot2::ggsave(
+    filename = file.path(out_dir, filename),
+    plot = plot_obj,
+    device = grDevices::cairo_pdf,
+    width = width,
+    height = height,
+    units = "in"
+  )
+}
+```
+
+```{r helpers, echo=FALSE}
+make_contrasts_full <- function(design) {
+  limma::makeContrasts(
+    Day_3_KLH_vs_NT = CohortDay_3_KLH - CohortNT,
+    Day_3_BCMA_vs_NT = CohortDay_3_BCMA - CohortNT,
+    Day_3_BCMA_vs_Day_3_KLH = CohortDay_3_BCMA - CohortDay_3_KLH,
+    Day_6_BCMA_vs_Day_6_KLH = CohortDay_6_BCMA - CohortDay_6_KLH,
+    Day_24_BCMA_vs_Day_24_KLH = CohortDay_24_BCMA - CohortDay_24_KLH,
+    Day_6_BCMA_vs_Day_3_BCMA = CohortDay_6_BCMA - CohortDay_3_BCMA,
+    Day_6_KLH_vs_Day_3_KLH = CohortDay_6_KLH - CohortDay_3_KLH,
+    Day_24_KLH_vs_Day_6_KLH = CohortDay_24_KLH - CohortDay_6_KLH,
+    Day_24_BCMA_vs_Day_6_BCMA = CohortDay_24_BCMA - CohortDay_6_BCMA,
+    Day_24_KLH_vs_NT = CohortDay_24_KLH - CohortNT,
+    Day_24_BCMA_vs_NT = CohortDay_24_BCMA - CohortNT,
+    levels = design
+  )
+}
+
+run_diffprop_list <- function(counts, design, contr, row_label_col) {
+  result_list <- list()
+  for (ctr in colnames(contr)) {
+    diff_test <- diffProp(y = counts, design = design, contrast = contr[, ctr])
+    diff_test$contr <- ctr
+    diff_test[[row_label_col]] <- rownames(diff_test)
+    result_list[[ctr]] <- diff_test
+  }
+  df <- do.call(rbind, result_list)
+  df$Cohort1 <- sapply(strsplit(gsub("_vs_", ",", df$contr), ","), `[[`, 1L)
+  df$Cohort2 <- sapply(strsplit(gsub("_vs_", ",", df$contr), ","), `[[`, 2L)
+  df
+}
+
+long_props <- function(counts, join_df, sample_col, type_col) {
+  cp <- apply(counts, 2L, function(x) x / sum(x))
+  out <- data.frame(cp, check.names = FALSE) %>%
+    t() %>%
+    reshape2::melt(value.name = "Proportion") %>%
+    dplyr::mutate(
+      !!sample_col := Var1,
+      !!type_col := Var2
+    ) %>%
+    dplyr::select(-Var1, -Var2) %>%
+    dplyr::left_join(join_df, by = sample_col)
+  out
+}
+
+plot_prop_boxplots_pval <- function(plot_df, result_list_df, facet_col, cohort_levels, color_dict) {
+  pval_df <- result_list_df %>%
+    dplyr::mutate(
+      group1 = Cohort1,
+      group2 = Cohort2,
+      label = paste0("p = ", signif(FDR, 2))
+    )
+  y_positions <- plot_df %>%
+    dplyr::group_by(.data[[facet_col]]) %>%
+    dplyr::summarise(y.position = max(Proportion, na.rm = TRUE) * 1.1, .groups = "drop")
+  pval_df <- dplyr::left_join(pval_df, y_positions, by = facet_col) %>%
+    dplyr::mutate(
+      label = dplyr::case_when(
+        FDR < 0.001 ~ "***",
+        FDR < 0.01 ~ "**",
+        FDR < 0.05 ~ "*",
+        TRUE ~ "ns"
+      )
+    ) %>%
+    dplyr::filter(FDR < 0.05) %>%
+    dplyr::group_by(.data[[facet_col]]) %>%
+    dplyr::arrange(FDR) %>%
+    dplyr::mutate(
+      y.position = y.position + (dplyr::row_number() - 1L) * 0.05 * y.position
+    ) %>%
+    dplyr::ungroup()
+
+  plot_df %>%
+    dplyr::mutate(Cohort = factor(Cohort, levels = cohort_levels)) %>%
+    ggplot(aes(x = Cohort, y = Proportion, fill = Cohort)) +
+    geom_boxplot() +
+    scale_fill_manual(values = color_dict) +
+    facet_wrap(as.formula(paste("~", facet_col)), scale = "free_y",ncol=2,dir='v') +
+    stat_pvalue_manual(
+      pval_df,
+      label = "label",
+      xmin = "Cohort1",
+      xmax = "Cohort2",
+      y.position = "y.position",
+      tip.length = 0.01,
+      size = 4
+    ) +
+    theme_minimal(base_size = 15) +
+    theme(legend.position = "top", axis.text.x = element_text(angle = 90, hjust = 1))
+}
+```
+
+## Load cells, CD4 split, cohort factor
+
+```{r}
+# Load the cell type labels (The T cells with stromal/myeloid genes were removed)
+roi_and_cell_type <- readr::read_csv(
+  file.path(
+    proj_root,
+    "data/01_all_cells/cell_annotation_no_T_contaminants.csv"
+  ),
+  num_threads = 8L
+)
+
+cd4_split <- readr::read_csv(
+  file.path(
+    proj_root,
+    "data/02_lineages/CD4T_cells/cd4_t_cells_annt.obs.csv"
+  )
+)
+
+cd4_foxp3_neg_id <- cd4_split %>%
+  dplyr::filter(cd4_t_cells_annt_leiden0.3_annot == "Cd4_Foxp3_Neg") %>%
+  dplyr::select(index)
+cd4_foxp3_pos_id <- cd4_split %>%
+  dplyr::filter(cd4_t_cells_annt_leiden0.3_annot == "Cd4_Foxp3_Pos") %>%
+  dplyr::select(index)
+
+roi_and_cell_type$corrected_tier1_t_tier2[
+  roi_and_cell_type$cell_id %in% cd4_foxp3_neg_id$index
+] <- "Cd4_Foxp3_Neg"
+roi_and_cell_type$corrected_tier1_t_tier2[
+  roi_and_cell_type$cell_id %in% cd4_foxp3_pos_id$index
+] <- "Cd4_Foxp3_Pos"
+
+roi_and_cell_type <- roi_and_cell_type %>%
+  dplyr::mutate(
+    Cohort = factor(Cohort, levels = cohort_levels)
+  )
+```
+
+## Stroma labels, drop Invalid MSC
+
+```{r}
+stroma_new_labels <- data.table::fread(
+  file.path(proj_root, "data/02_lineages/Stromal_cells/20260511_stroma_types_fixed_msc_plasma.csv")
+)
+stroma_new_labels$Cohort <- factor(
+  stroma_new_labels$Cohort,
+  levels = cohort_levels
+)
+
+roi_and_cell_type <- roi_and_cell_type[!(roi_and_cell_type$cell_id %in% stroma_new_labels$cell_id[stroma_new_labels$stromal_cells_leiden1_annot_msc_plasma_fixed=='Invalid_MSC']),]
+stroma_new_labels <- stroma_new_labels[stroma_new_labels$stromal_cells_leiden1_annot_msc_plasma_fixed!='Invalid_MSC',]
+```
+
+## Whole-tissue cell types (exclude Muscle): quasi-binomial across cohorts
+
+```{r}
+celltype_count <- table(
+  roi_and_cell_type$corrected_tier1_t_tier2,
+  roi_and_cell_type$sample_id
+)
+celltype_count <- celltype_count[rownames(celltype_count) != "Muscle", , drop = FALSE]
+
+counts <- celltype_count
+samples_df <- roi_and_cell_type %>%
+  dplyr::distinct(.data$sample_id, .data$Cohort)
+rownames(samples_df) <- samples_df$sample_id
+samples_df <- samples_df[colnames(counts), , drop = FALSE]
+samples_df$sample_name <- samples_df$sample_id
+design <- model.matrix(~ 0 + Cohort, data = samples_df)
+
+contr <- make_contrasts_full(design)
+result_list_df <- run_diffprop_list(counts, design, contr, "corrected_tier1_t_tier2")
+
+plot_df <- long_props(counts, samples_df, "sample_name", "corrected_tier1_t_tier2")
+```
+
+```{r, fig.width=15, fig.height=15}
+p <- plot_df %>%
+  ggplot(aes(x = corrected_tier1_t_tier2, y = Proportion, fill = Cohort)) +
+  geom_boxplot() +
+  scale_fill_manual(values = color_dict) +
+  facet_wrap(~corrected_tier1_t_tier2, scale = "free") +
+  theme_minimal(base_size = 15) +
+  theme(legend.position = "top")
+print(p)
+save_pdf_plot(p, "01_whole_tissue_celltype_boxplots.pdf", 
+              width = 15, height = 15)
+```
+
+```{r, fig.width=8, fig.height=22}
+Lymphoid <- c(
+  "Plasma cells",
+  "Cd8_High",
+  "Cd4_Foxp3_Neg",
+  "Cd4_Foxp3_Pos",
+  "DC",
+  "NK",
+  "B cells"
+)
+
+non_Lym <- c("Stroma",
+  "Macrophage", "Monocyte",
+  "Early myeloid",
+  "Late myeloid",
+  "Red cells",
+  "Megakaryocytes",
+  "HSPC",
+   "Muscle"
+)
+facet_col <- 'corrected_tier1_t_tier2'
+facet_levels <- c(Lymphoid, non_Lym)
+facet_levels <- facet_levels[facet_levels %in% unique(as.character(plot_df[[facet_col]]))]
+
+plot_df <- plot_df %>%
+  dplyr::mutate(!!facet_col := factor(.data[[facet_col]], levels = facet_levels))
+
+pval_df <- result_list_df %>%
+  dplyr::mutate(!!facet_col := factor(.data[[facet_col]], levels = facet_levels))
+
+p <- plot_prop_boxplots_pval(
+  plot_df, pval_df,
+  "corrected_tier1_t_tier2", cohort_levels, color_dict
+)
+print(p)
+save_pdf_plot(p, "02_whole_tissue_celltype_boxplots_pval.pdf",
+              width = 8, height = 22)
+```
+
+## Stroma subtypes: whole sample (named clusters, exclude Muscle)
+
+```{r}
+celltype_count <- table(
+  stroma_new_labels$stromal_cells_leiden1_annot_msc_plasma_fixed,
+  stroma_new_labels$SampleName
+)
+celltype_count <- celltype_count[rownames(celltype_count) != "Muscle", , drop = FALSE]
+
+counts_stroma_whole <- celltype_count
+samples_st <- stroma_new_labels %>%
+  dplyr::distinct(.data$SampleName, .data$Cohort)
+samples_st <- data.frame(samples_st)
+rownames(samples_st) <- samples_st$SampleName
+samples_st <- samples_st[colnames(counts_stroma_whole), , drop = FALSE]
+samples_st$sample_name <- samples_st$SampleName
+design_st <- model.matrix(~ 0 + Cohort, data = samples_st)
+
+contr_st <- make_contrasts_full(design_st)
+result_list_st <- run_diffprop_list(
+  counts_stroma_whole, design_st, contr_st,
+  "stroma_labels"
+)
+
+plot_df_st_whole <- long_props(
+  counts_stroma_whole, samples_st,
+  "sample_name", "stroma_labels"
+)
+```
+
+```{r, fig.width=10, fig.height=10}
+p <- plot_df_st_whole %>%
+  ggplot(aes(x = stroma_labels, y = Proportion, fill = Cohort)) +
+  geom_boxplot() +
+  scale_fill_manual(values = color_dict) +
+  facet_wrap(~stroma_labels, scale = "free") +
+  theme_minimal(base_size = 15) +
+  theme(legend.position = "top")
+print(p)
+save_pdf_plot(p, "09_stroma_whole_boxplots.pdf", width = 10, height = 10)
+```
+
+```{r, fig.width=10, fig.height=14}
+p <- plot_prop_boxplots_pval(
+  plot_df_st_whole, result_list_st,
+  "stroma_labels", cohort_levels, color_dict
+)
+print(p)
+save_pdf_plot(p, "10_stroma_whole_boxplots_pval.pdf", width = 10, height = 14)
+```
+
+## Session info
+
+```{r}
+sessionInfo()
+```

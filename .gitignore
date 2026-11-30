@@ -1,0 +1,15 @@
+# Processed data is deposited on Zenodo (see README); download it into ./data
+/data/
+
+# Created by running the scripts
+/figures/
+/output/
+/logs/
+
+# Leftovers from R, Python, Jupyter and Snakemake
+.Rhistory
+.RData
+Rplots.pdf
+__pycache__/
+.ipynb_checkpoints/
+.snakemake/

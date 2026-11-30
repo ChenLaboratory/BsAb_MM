@@ -1,0 +1,692 @@
+---
+title: "2026-08-28_quasi_bin_fig_cd8_broad_types"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: show
+    theme: yeti
+    highlight: tango
+    number_sections: true
+    self_contained: true
+    df_print: paged
+date: "2026-08-28"
+---
+
+CD8 subtype summaries used by `scripts/05_R_analysis/ms_figures/Fig4/20260828_cd8t_boxplots.R`,
+plus stacked-bar plots of CD8 subtype composition in the whole sample, in ROI only,
+and in non-ROI only.
+
+ROI membership is the plasma-gene density assign
+(`data/04_scider_ROI/per_sample/`).
+Full-myeloma samples (`BCMA_366`, `KLH_367`, `KLH_373`, `KLH_376`) have residual
+nonROI cells folded into the dominant ROI.
+
+Boxplot inputs written to `figures/2026_08_28_outs`:
+
+- `plot_df_st_whole.csv`, `result_list_st_whole.csv`
+- `plot_df_st_roi.csv`, `result_list_st_roi.csv`, `counts_cd8t_roi.csv`
+- `plot_df_nr_st.csv`, `result_list_nr_st.csv`, `celltype_count_nonroi_cd8.csv`
+
+```{r setup, message=FALSE}
+suppressPackageStartupMessages({
+  library(readr)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(limma)
+  library(reshape2)
+})
+
+## Data root = the folder holding data/ and scripts/. Set MM_ROOT, or run from anywhere inside it.
+proj_root <- Sys.getenv("MM_ROOT", unset = "")
+if (!nzchar(proj_root)) {
+  proj_root <- normalizePath(getwd())
+  while (!file.exists(file.path(proj_root, "data", "Sample_Meta.txt")) && dirname(proj_root) != proj_root)
+    proj_root <- dirname(proj_root)
+}
+if (!file.exists(file.path(proj_root, "data", "Sample_Meta.txt")))
+  stop("Data root not found. Set MM_ROOT to the folder that contains data/ and scripts/.")
+
+source(file.path(
+  proj_root,
+  "scripts/05_R_analysis/03_celltype_composition_tests/20251218_quasi_binomial_cell_type_proportion.R"
+))
+
+cohort_levels <- c(
+  "NT", "Day_3_KLH", "Day_3_BCMA",
+  "Day_6_KLH", "Day_6_BCMA",
+  "Day_24_KLH", "Day_24_BCMA"
+)
+
+x_labels <- c(
+  "NT"    = "NT\n0",
+  "Day_3_KLH"  = "-\n3",
+  "Day_3_BCMA" = "+\n3",
+  "Day_6_KLH"  = "-\n6",
+  "Day_6_BCMA" = "+\n6",
+  "Day_24_KLH" = "-\n24",
+  "Day_24_BCMA"= "+\n24"
+)
+
+## Full-myeloma slides (entire marrow plasma-infiltrated).
+## Residual nonROI cells are reassigned into the dominant ROI.
+full_mm_samples <- c(
+  "BCMA_366",
+  "KLH_367",
+  "KLH_373",
+  "KLH_376"
+)
+
+cd8_subtype_levels <- c(
+  "Naive_like", "Early_activated", "Trans_prolif.",
+  "Trans_eff.", "Stem_like", "Terminally_differentiated"
+)
+
+out_dir <- file.path(proj_root, "figures", "2026_08_28_outs")
+if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
+
+roi_assign_root <- file.path(
+  proj_root,
+  "data/04_scider_ROI/per_sample"
+)
+
+save_pdf_plot <- function(plot_obj, filename, width = 12, height = 10) {
+  ggplot2::ggsave(
+    filename = file.path(out_dir, filename),
+    plot = plot_obj,
+    device = grDevices::cairo_pdf,
+    width = width,
+    height = height,
+    units = "in"
+  )
+}
+```
+
+```{r helpers, echo=FALSE}
+make_contrasts_full <- function(design) {
+  limma::makeContrasts(
+    Day_3_KLH_vs_NT = CohortDay_3_KLH - CohortNT,
+    Day_3_BCMA_vs_NT = CohortDay_3_BCMA - CohortNT,
+    Day_3_BCMA_vs_Day_3_KLH = CohortDay_3_BCMA - CohortDay_3_KLH,
+    Day_6_BCMA_vs_Day_6_KLH = CohortDay_6_BCMA - CohortDay_6_KLH,
+    Day_24_BCMA_vs_Day_24_KLH = CohortDay_24_BCMA - CohortDay_24_KLH,
+    Day_6_BCMA_vs_Day_3_BCMA = CohortDay_6_BCMA - CohortDay_3_BCMA,
+    Day_6_KLH_vs_Day_3_KLH = CohortDay_6_KLH - CohortDay_3_KLH,
+    Day_24_KLH_vs_Day_6_KLH = CohortDay_24_KLH - CohortDay_6_KLH,
+    Day_24_BCMA_vs_Day_6_BCMA = CohortDay_24_BCMA - CohortDay_6_BCMA,
+    Day_24_KLH_vs_NT = CohortDay_24_KLH - CohortNT,
+    Day_24_BCMA_vs_NT = CohortDay_24_BCMA - CohortNT,
+    levels = design
+  )
+}
+
+#' Matches original "None-ROI regions" notebook (some Day_24 contrasts omitted)
+make_contrasts_nonroi_cd8 <- function(design) {
+  limma::makeContrasts(
+    Day_3_KLH_vs_NT = CohortDay_3_KLH - CohortNT,
+    Day_3_BCMA_vs_NT = CohortDay_3_BCMA - CohortNT,
+    Day_3_BCMA_vs_Day_3_KLH = CohortDay_3_BCMA - CohortDay_3_KLH,
+    Day_6_BCMA_vs_Day_6_KLH = CohortDay_6_BCMA - CohortDay_6_KLH,
+    Day_6_BCMA_vs_Day_3_BCMA = CohortDay_6_BCMA - CohortDay_3_BCMA,
+    Day_6_KLH_vs_Day_3_KLH = CohortDay_6_KLH - CohortDay_3_KLH,
+    Day_24_BCMA_vs_Day_6_BCMA = CohortDay_24_BCMA - CohortDay_6_BCMA,
+    Day_24_BCMA_vs_NT = CohortDay_24_BCMA - CohortNT,
+    levels = design
+  )
+}
+
+run_diffprop_list <- function(counts, design, contr, row_label_col) {
+  result_list <- list()
+  for (ctr in colnames(contr)) {
+    diff_test <- diffProp(y = counts, design = design, contrast = contr[, ctr])
+    diff_test$contr <- ctr
+    diff_test[[row_label_col]] <- rownames(diff_test)
+    result_list[[ctr]] <- diff_test
+  }
+  df <- do.call(rbind, result_list)
+  df$Cohort1 <- sapply(strsplit(gsub("_vs_", ",", df$contr), ","), `[[`, 1L)
+  df$Cohort2 <- sapply(strsplit(gsub("_vs_", ",", df$contr), ","), `[[`, 2L)
+  df
+}
+
+long_props <- function(counts, join_df, sample_col, type_col) {
+  cp <- apply(counts, 2L, function(x) x / sum(x))
+  out <- data.frame(cp, check.names = FALSE) %>%
+    t() %>%
+    reshape2::melt(value.name = "Proportion") %>%
+    dplyr::mutate(
+      !!sample_col := Var1,
+      !!type_col := Var2
+    ) %>%
+    dplyr::select(-Var1, -Var2) %>%
+    dplyr::left_join(join_df, by = sample_col)
+  out
+}
+
+sample_roi_meta_from_matrix <- function(count_mat, roi_and_cell_type) {
+  cn <- colnames(count_mat)
+  data.frame(
+    sample_roi_name = cn,
+    Cohort = roi_and_cell_type$Cohort[match(cn, roi_and_cell_type$sample_id_roi)],
+    roi = roi_and_cell_type$roi[match(cn, roi_and_cell_type$sample_id_roi)],
+    row.names = cn,
+    stringsAsFactors = FALSE
+  )
+}
+
+load_plasma_gene_roi_assign <- function(roi_assign_root) {
+  assign_files <- list.files(
+    roi_assign_root,
+    pattern = "_roi_assign\\.csv$",
+    recursive = TRUE,
+    full.names = TRUE
+  )
+  if (length(assign_files) == 0L) {
+    stop("No *_roi_assign.csv found under ", roi_assign_root)
+  }
+  dplyr::bind_rows(lapply(assign_files, function(f) {
+    df <- readr::read_csv(f, show_col_types = FALSE, progress = FALSE)
+    roi_cols <- grep("_roi$", names(df), value = TRUE)
+    if (length(roi_cols) != 1L) {
+      stop("Expected exactly one *_roi column in ", f, "; found: ",
+           paste(roi_cols, collapse = ", "))
+    }
+    data.frame(
+      cell_id = as.character(df$cell_id),
+      sample_id_assign = as.character(df$sample_id),
+      roi_raw = df[[roi_cols[[1]]]],
+      roi_slot = roi_cols[[1]],
+      stringsAsFactors = FALSE
+    )
+  })) %>%
+    dplyr::mutate(
+      ## NA / "None" = outside ROI; otherwise keep ROI id as character
+      roi = dplyr::case_when(
+        is.na(.data$roi_raw) ~ NA_character_,
+        as.character(.data$roi_raw) %in% c("None", "none", "NA", "") ~ NA_character_,
+        TRUE ~ as.character(.data$roi_raw)
+      )
+    ) %>%
+    dplyr::select(.data$cell_id, .data$sample_id_assign, .data$roi, .data$roi_slot)
+}
+```
+
+# Load cells and plasma-gene ROI assignments
+
+Cell-type labels come from the filtered cell table. ROI membership is replaced
+by the plasma-gene assigns.
+
+```{r load-cells}
+roi_and_cell_type <- readr::read_csv(
+  file.path(
+    proj_root,
+    "data/01_all_cells/cell_annotation_no_T_contaminants.csv"
+  ),
+  num_threads = 8L,
+  show_col_types = FALSE
+)
+
+## Drop old Plasma+T ROI labels; keep annotation columns
+roi_and_cell_type <- roi_and_cell_type %>%
+  dplyr::select(-dplyr::any_of(c("roi", "sample_id_roi")))
+
+new_roi <- load_plasma_gene_roi_assign(roi_assign_root)
+message("Loaded plasma-gene ROI assigns: ", dplyr::n_distinct(new_roi$sample_id_assign),
+        " samples, ", nrow(new_roi), " cells")
+message("ROI slot name(s): ", paste(unique(new_roi$roi_slot), collapse = ", "))
+
+samples_with_new_roi <- sort(unique(new_roi$sample_id_assign))
+samples_in_annot <- sort(unique(roi_and_cell_type$sample_id))
+missing_assign <- setdiff(samples_in_annot, samples_with_new_roi)
+extra_assign <- setdiff(samples_with_new_roi, samples_in_annot)
+if (length(missing_assign) > 0L) {
+  message(
+    "Samples missing new ROI assign — all cells labelled nonROI: ",
+    paste(missing_assign, collapse = ", ")
+  )
+}
+if (length(extra_assign) > 0L) {
+  message("Samples with ROI assign but not in annotation table: ",
+          paste(extra_assign, collapse = ", "))
+}
+
+## Keep all annotated samples. left_join leaves roi = NA (nonROI) when
+## there is no assign file or a cell is not in the assign table.
+roi_and_cell_type <- roi_and_cell_type %>%
+  dplyr::left_join(
+    new_roi %>% dplyr::select(.data$cell_id, .data$roi),
+    by = "cell_id"
+  )
+
+## Full-mm: fold residual nonROI cells into the sample's dominant ROI id
+full_mm_present <- intersect(full_mm_samples, unique(as.character(roi_and_cell_type$sample_id)))
+full_mm_absent <- setdiff(full_mm_samples, unique(as.character(roi_and_cell_type$sample_id)))
+if (length(full_mm_absent) > 0L) {
+  message("full_mm samples not in annotation table: ", paste(full_mm_absent, collapse = ", "))
+}
+if (length(full_mm_present) > 0L) {
+  message("Reassigning nonROI -> dominant ROI for full_mm samples: ",
+          paste(full_mm_present, collapse = ", "))
+  dominant_roi <- roi_and_cell_type %>%
+    dplyr::filter(
+      .data$sample_id %in% full_mm_present,
+      !is.na(.data$roi)
+    ) %>%
+    dplyr::count(.data$sample_id, .data$roi, name = "n") %>%
+    dplyr::group_by(.data$sample_id) %>%
+    dplyr::slice_max(order_by = .data$n, n = 1L, with_ties = FALSE) %>%
+    dplyr::ungroup() %>%
+    dplyr::select(.data$sample_id, roi_dom = .data$roi)
+
+  n_reassign_before <- roi_and_cell_type %>%
+    dplyr::filter(.data$sample_id %in% full_mm_present, is.na(.data$roi)) %>%
+    nrow()
+
+  roi_and_cell_type <- roi_and_cell_type %>%
+    dplyr::left_join(dominant_roi, by = "sample_id") %>%
+    dplyr::mutate(
+      roi = dplyr::if_else(
+        .data$sample_id %in% full_mm_present & is.na(.data$roi),
+        dplyr::coalesce(.data$roi_dom, "1"),
+        .data$roi
+      )
+    ) %>%
+    dplyr::select(-.data$roi_dom)
+
+  message("Reassigned nonROI cells in full_mm samples: ", n_reassign_before)
+}
+
+roi_and_cell_type <- roi_and_cell_type %>%
+  dplyr::mutate(
+    Cohort = factor(Cohort, levels = cohort_levels),
+    region = dplyr::if_else(is.na(.data$roi), "nonROI", "ROI"),
+    region = factor(region, levels = c("nonROI", "ROI"))
+  )
+
+roi_and_cell_type$sample_id_roi <- paste0(
+  roi_and_cell_type$sample_id, "-ROI_",
+  roi_and_cell_type$roi
+)
+
+## Drop non-ROI pseudo-samples for non-NT. NT keeps the whole sample.
+remove_none <- unique(as.character(roi_and_cell_type$sample_id_roi[
+  is.na(roi_and_cell_type$roi) &
+    as.character(roi_and_cell_type$Cohort) != "NT"
+]))
+```
+
+# CD8T cells new labels
+
+```{r}
+cd8_df <- read.csv(
+  file.path(
+    proj_root,
+    "data/02_lineages/CD8T_cells/cd8t_cells_reclustered_excl2_9.obs.csv"
+  )
+)
+
+cd8_df$Cohort <- factor(
+  cd8_df$Cohort,
+  levels = cohort_levels
+)
+```
+
+# CD8T subtypes: whole sample
+
+These two CSVs are the whole-sample boxplot inputs.
+
+```{r}
+celltype_count <- table(
+  cd8_df$cd8t_cells_broad,
+  cd8_df$SampleName
+)
+
+counts_cd8t_whole <- celltype_count
+
+samples_st <- cd8_df %>%
+  dplyr::distinct(.data$SampleName, .data$Cohort)
+samples_st <- data.frame(samples_st)
+rownames(samples_st) <- samples_st$SampleName
+samples_st <- samples_st[colnames(counts_cd8t_whole), , drop = FALSE]
+samples_st$sample_name <- samples_st$SampleName
+design_st <- model.matrix(~ 0 + Cohort, data = samples_st)
+
+contr_st <- make_contrasts_full(design_st)
+result_list_st <- run_diffprop_list(
+  counts_cd8t_whole, design_st, contr_st,
+  "cd8t_labels"
+)
+
+plot_df_st_whole <- long_props(
+  counts_cd8t_whole, samples_st,
+  "sample_name", "cd8t_labels"
+)
+
+plot_df_st_whole %>% write.csv(file.path(out_dir, "plot_df_st_whole.csv"))
+write.csv(result_list_st, file.path(out_dir, "result_list_st_whole.csv"))
+```
+
+# CD8T in ROIs
+
+```{r}
+roi_and_cd8_groups <- roi_and_cell_type %>%
+  dplyr::filter(.data$corrected_tier1_t_tier2 == "Cd8_High")
+
+roi_and_cd8_groups$cd8t_cells_broad <-
+  cd8_df$cd8t_cells_broad[
+    match(roi_and_cd8_groups$cell_id, cd8_df$index)
+  ]
+
+celltype_count_across_roi_cd8 <- table(
+  roi_and_cd8_groups$cd8t_cells_broad,
+  roi_and_cd8_groups$sample_id_roi
+)
+celltype_count_across_roi_cd8 <- celltype_count_across_roi_cd8[
+  rownames(celltype_count_across_roi_cd8) != "Muscle",
+  ,
+  drop = FALSE
+]
+
+sample_roi_df_cd8 <- sample_roi_meta_from_matrix(
+  celltype_count_across_roi_cd8,
+  roi_and_cell_type
+)
+sample_roi_df_cd8 <- sample_roi_df_cd8[
+  !sample_roi_df_cd8$sample_roi_name %in% remove_none,
+  ,
+  drop = FALSE
+]
+counts_cd8t_roi <- celltype_count_across_roi_cd8[
+  ,
+  rownames(sample_roi_df_cd8),
+  drop = FALSE
+]
+design_cd8t_roi <- model.matrix(~ 0 + Cohort, data = sample_roi_df_cd8)
+contr_cd8t_roi <- make_contrasts_full(design_cd8t_roi)
+result_list_st_roi <- run_diffprop_list(
+  counts_cd8t_roi, design_cd8t_roi, contr_cd8t_roi,
+  "cd8t_labels"
+)
+plot_df_st_roi <- long_props(
+  counts_cd8t_roi, sample_roi_df_cd8,
+  "sample_roi_name", "cd8t_labels"
+)
+
+write.csv(plot_df_st_roi, file.path(out_dir, "plot_df_st_roi.csv"))
+write.csv(result_list_st_roi, file.path(out_dir, "result_list_st_roi.csv"))
+write.csv(counts_cd8t_roi, file.path(out_dir, "counts_cd8t_roi.csv"))
+```
+
+# CD8 in non-ROI tissue (NT keeps all cells)
+
+```{r}
+non_roi_cd8 <- roi_and_cell_type %>%
+  dplyr::filter(
+    .data$corrected_tier1_t_tier2 == "Cd8_High",
+    is.na(.data$roi) | .data$Cohort == "NT"
+  )
+non_roi_cd8$cd8t_cells_broad <- cd8_df$cd8t_cells_broad[
+  match(non_roi_cd8$cell_id, cd8_df$index)
+]
+non_roi_cd8 <- non_roi_cd8 %>%
+  dplyr::filter(!is.na(.data$cd8t_cells_broad))
+
+celltype_count_nonroi_cd8 <- table(
+  non_roi_cd8$cd8t_cells_broad,
+  non_roi_cd8$sample_id
+)
+write.csv(celltype_count_nonroi_cd8, file.path(out_dir, "celltype_count_nonroi_cd8.csv"))
+
+counts_nr_st <- celltype_count_nonroi_cd8
+samples_nr_st <- non_roi_cd8 %>%
+  dplyr::distinct(.data$sample_id, .data$Cohort)
+samples_nr_st <- as.data.frame(samples_nr_st)
+rownames(samples_nr_st) <- samples_nr_st$sample_id
+samples_nr_st <- samples_nr_st[colnames(counts_nr_st), , drop = FALSE]
+samples_nr_st$sample_name <- samples_nr_st$sample_id
+design_nr_st <- model.matrix(~ 0 + Cohort, data = samples_nr_st)
+
+contr_nr_st <- make_contrasts_nonroi_cd8(design_nr_st)
+result_list_nr_st <- run_diffprop_list(
+  counts_nr_st, design_nr_st, contr_nr_st,
+  "cd8t_labels"
+)
+write.csv(result_list_nr_st, file.path(out_dir, "result_list_nr_st.csv"))
+
+plot_df_nr_st <- long_props(
+  counts_nr_st, samples_nr_st,
+  "sample_name", "cd8t_labels"
+)
+write.csv(plot_df_nr_st, file.path(out_dir, "plot_df_nr_st.csv"))
+```
+
+# Stacked bars: CD8 subtypes
+
+Separate bars for the whole sample, for ROI only, and for nonROI only.
+Each is drawn per sample and after summing samples within a cohort.
+
+```{r cd8-subtype-stacked-bars, fig.width=14, fig.height=10}
+cd8_subtype_fill <- c(
+  "Early_activated" = "#FF69B4",
+  "Naive_like" = "#ff8c00",
+  "Stem_like" = "#ff0000",
+  "Terminally_differentiated" = "#0d00ff",
+  "Trans_eff." = "#f2ff00",
+  "Trans_prolif." = "#BF94E4"
+)
+
+cd8_subtype_stack_df <- roi_and_cd8_groups %>%
+  dplyr::filter(
+    !is.na(.data$cd8t_cells_broad),
+    !(.data$cd8t_cells_broad %in% "Muscle")
+  ) %>%
+  dplyr::count(
+    .data$sample_id, .data$Cohort, .data$region, .data$cd8t_cells_broad,
+    name = "n"
+  ) %>%
+  dplyr::mutate(
+    Cohort = factor(as.character(.data$Cohort), levels = cohort_levels),
+    region = factor(as.character(.data$region), levels = c("ROI", "nonROI")),
+    cd8t_cells_broad = factor(.data$cd8t_cells_broad, levels = cd8_subtype_levels)
+  )
+
+cd8_whole_stack_df <- cd8_df %>%
+  dplyr::filter(
+    !is.na(.data$cd8t_cells_broad),
+    !(.data$cd8t_cells_broad %in% "Muscle")
+  ) %>%
+  dplyr::count(
+    .data$SampleName, .data$Cohort, .data$cd8t_cells_broad,
+    name = "n"
+  ) %>%
+  dplyr::mutate(
+    sample_id = .data$SampleName,
+    Cohort = factor(as.character(.data$Cohort), levels = cohort_levels),
+    cd8t_cells_broad = factor(.data$cd8t_cells_broad, levels = cd8_subtype_levels)
+  )
+
+write.csv(
+  cd8_subtype_stack_df,
+  file.path(out_dir, "cd8_subtype_counts_by_sample_region.csv"),
+  row.names = FALSE
+)
+write.csv(
+  cd8_whole_stack_df,
+  file.path(out_dir, "cd8_subtype_counts_by_sample_whole.csv"),
+  row.names = FALSE
+)
+
+plot_cd8_subtype_stacked <- function(df, region_keep, position, ylab, title) {
+  df %>%
+    dplyr::filter(.data$region == region_keep) %>%
+    ggplot(aes(x = sample_id, y = n, fill = cd8t_cells_broad)) +
+    ggplot2::geom_col(
+      position = position, width = 0.85,
+      colour = "black", linewidth = 0.5
+    ) +
+    facet_wrap(~Cohort, scales = "free_x", nrow = 2) +
+    scale_fill_manual(values = cd8_subtype_fill, name = "CD8 subtype", drop = FALSE) +
+    labs(title = title, x = NULL, y = ylab) +
+    theme_minimal(base_size = 12) +
+    theme(
+      axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 15),
+      panel.grid.major.x = element_blank()
+    )
+}
+
+plot_cd8_whole_stacked <- function(df, position, ylab, title) {
+  df %>%
+    ggplot(aes(x = sample_id, y = n, fill = cd8t_cells_broad)) +
+    ggplot2::geom_col(
+      position = position, width = 0.85,
+      colour = "black", linewidth = 0.5
+    ) +
+    facet_wrap(~Cohort, scales = "free_x", nrow = 2) +
+    scale_fill_manual(values = cd8_subtype_fill, name = "CD8 subtype", drop = FALSE) +
+    labs(title = title, x = NULL, y = ylab) +
+    theme_minimal(base_size = 12) +
+    theme(
+      axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 15),
+      panel.grid.major.x = element_blank()
+    )
+}
+
+p_whole_prop <- plot_cd8_whole_stacked(
+  cd8_whole_stack_df, "fill",
+  ylab = "Proportion of CD8",
+  title = "CD8 subtype composition in the whole sample (per sample)"
+)
+p_whole_count <- plot_cd8_whole_stacked(
+  cd8_whole_stack_df, "stack",
+  ylab = "Number of CD8 cells",
+  title = "CD8 subtype counts in the whole sample (per sample)"
+)
+p_roi_prop <- plot_cd8_subtype_stacked(
+  cd8_subtype_stack_df, "ROI", "fill",
+  ylab = "Proportion of CD8 in ROI",
+  title = "CD8 subtype composition in ROI (per sample)"
+)
+p_nonroi_prop <- plot_cd8_subtype_stacked(
+  cd8_subtype_stack_df, "nonROI", "fill",
+  ylab = "Proportion of CD8 in nonROI",
+  title = "CD8 subtype composition in nonROI (per sample)"
+)
+p_roi_count <- plot_cd8_subtype_stacked(
+  cd8_subtype_stack_df, "ROI", "stack",
+  ylab = "Number of CD8 cells in ROI",
+  title = "CD8 subtype counts in ROI (per sample)"
+)
+p_nonroi_count <- plot_cd8_subtype_stacked(
+  cd8_subtype_stack_df, "nonROI", "stack",
+  ylab = "Number of CD8 cells in nonROI",
+  title = "CD8 subtype counts in nonROI (per sample)"
+)
+
+save_pdf_plot(p_whole_prop, "16_cd8_subtype_stacked_prop_whole.pdf", width = 14, height = 8)
+save_pdf_plot(p_whole_count, "16_cd8_subtype_stacked_counts_whole.pdf", width = 14, height = 8)
+save_pdf_plot(p_roi_prop, "16_cd8_subtype_stacked_prop_ROI.pdf", width = 14, height = 8)
+save_pdf_plot(p_nonroi_prop, "16_cd8_subtype_stacked_prop_nonROI.pdf", width = 14, height = 8)
+save_pdf_plot(p_roi_count, "16_cd8_subtype_stacked_counts_ROI.pdf", width = 14, height = 8)
+save_pdf_plot(p_nonroi_count, "16_cd8_subtype_stacked_counts_nonROI.pdf", width = 14, height = 8)
+
+## Cohort-aggregated (sum cells across samples)
+cd8_subtype_cohort_df <- cd8_subtype_stack_df %>%
+  dplyr::group_by(.data$Cohort, .data$region, .data$cd8t_cells_broad) %>%
+  dplyr::summarise(n = sum(.data$n), .groups = "drop")
+
+cd8_whole_cohort_df <- cd8_whole_stack_df %>%
+  dplyr::group_by(.data$Cohort, .data$cd8t_cells_broad) %>%
+  dplyr::summarise(n = sum(.data$n), .groups = "drop")
+
+write.csv(
+  cd8_subtype_cohort_df,
+  file.path(out_dir, "cd8_subtype_counts_by_cohort_region.csv"),
+  row.names = FALSE
+)
+write.csv(
+  cd8_whole_cohort_df,
+  file.path(out_dir, "cd8_subtype_counts_by_cohort_whole.csv"),
+  row.names = FALSE
+)
+
+plot_cd8_subtype_stacked_cohort <- function(df, region_keep, position, ylab, title) {
+  df %>%
+    dplyr::filter(.data$region == region_keep) %>%
+    ggplot(aes(x = Cohort, y = n, fill = cd8t_cells_broad)) +
+    ggplot2::geom_col(
+      position = position, width = 0.7,
+      colour = "black", linewidth = 0.5
+    ) +
+    scale_x_discrete(limits = cohort_levels, labels = x_labels) +
+    scale_fill_manual(values = cd8_subtype_fill, name = "CD8 subtype", drop = FALSE) +
+    labs(title = title, x = NULL, y = ylab) +
+    theme_minimal(base_size = 12) +
+    theme(
+      axis.text.x = element_text(lineheight = 0.9, size = 15),
+      panel.grid.major.x = element_blank()
+    )
+}
+
+plot_cd8_whole_stacked_cohort <- function(df, position, ylab, title) {
+  df %>%
+    ggplot(aes(x = Cohort, y = n, fill = cd8t_cells_broad)) +
+    ggplot2::geom_col(
+      position = position, width = 0.7,
+      colour = "black", linewidth = 0.5
+    ) +
+    scale_x_discrete(limits = cohort_levels, labels = x_labels) +
+    scale_fill_manual(values = cd8_subtype_fill, name = "CD8 subtype", drop = FALSE) +
+    labs(title = title, x = NULL, y = ylab) +
+    theme_minimal(base_size = 12) +
+    theme(
+      axis.text.x = element_text(lineheight = 0.9, size = 15),
+      panel.grid.major.x = element_blank()
+    )
+}
+
+p_whole_prop_ch <- plot_cd8_whole_stacked_cohort(
+  cd8_whole_cohort_df, "fill",
+  ylab = "Proportion of CD8",
+  title = "CD8 subtype composition in the whole sample (cohort-aggregated)"
+)
+p_whole_count_ch <- plot_cd8_whole_stacked_cohort(
+  cd8_whole_cohort_df, "stack",
+  ylab = "Number of CD8 cells",
+  title = "CD8 subtype counts in the whole sample (cohort-aggregated)"
+)
+p_roi_prop_ch <- plot_cd8_subtype_stacked_cohort(
+  cd8_subtype_cohort_df, "ROI", "fill",
+  ylab = "Proportion of CD8 in ROI",
+  title = "CD8 subtype composition in ROI (cohort-aggregated)"
+)
+p_nonroi_prop_ch <- plot_cd8_subtype_stacked_cohort(
+  cd8_subtype_cohort_df, "nonROI", "fill",
+  ylab = "Proportion of CD8 in nonROI",
+  title = "CD8 subtype composition in nonROI (cohort-aggregated)"
+)
+p_roi_count_ch <- plot_cd8_subtype_stacked_cohort(
+  cd8_subtype_cohort_df, "ROI", "stack",
+  ylab = "Number of CD8 cells in ROI",
+  title = "CD8 subtype counts in ROI (cohort-aggregated)"
+)
+p_nonroi_count_ch <- plot_cd8_subtype_stacked_cohort(
+  cd8_subtype_cohort_df, "nonROI", "stack",
+  ylab = "Number of CD8 cells in nonROI",
+  title = "CD8 subtype counts in nonROI (cohort-aggregated)"
+)
+
+save_pdf_plot(p_whole_prop_ch, "16b_cd8_subtype_cohort_stacked_prop_whole.pdf", width = 9, height = 5)
+save_pdf_plot(p_whole_count_ch, "16b_cd8_subtype_cohort_stacked_counts_whole.pdf", width = 9, height = 5)
+save_pdf_plot(p_roi_prop_ch, "16b_cd8_subtype_cohort_stacked_prop_ROI.pdf", width = 9, height = 5)
+save_pdf_plot(p_nonroi_prop_ch, "16b_cd8_subtype_cohort_stacked_prop_nonROI.pdf", width = 9, height = 5)
+save_pdf_plot(p_roi_count_ch, "16b_cd8_subtype_cohort_stacked_counts_ROI.pdf", width = 9, height = 5)
+save_pdf_plot(p_nonroi_count_ch, "16b_cd8_subtype_cohort_stacked_counts_nonROI.pdf", width = 9, height = 5)
+```
+
+# Session info
+
+```{r}
+sessionInfo()
+```

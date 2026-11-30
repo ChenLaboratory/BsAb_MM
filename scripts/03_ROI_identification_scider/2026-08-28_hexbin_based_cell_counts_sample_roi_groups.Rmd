@@ -1,0 +1,893 @@
+---
+title: "sample ROI groups (plasma-gene ROI)"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    theme: spacelab
+    highlight: tango
+    code_folding: hide
+date: "2026-08-28"
+---
+
+Hex-bin cell counts in BM, using **plasma-gene density ROIs**
+(`Sdc1` + `Jchain` + `Prdm1`) from
+`data/04_scider_ROI/per_sample/`.
+
+Changes relative to the earlier Plasma+T-ROI version of this analysis:
+
+1. Old Plasma+T `sample_id_roi` is kept as `old_plasma_t_roi`.
+2. New `sample_id_roi` and `roi` come from today's plasma-gene assigns.
+3. Samples without an assign CSV keep all cells as nonROI (`roi = NA`).
+4. Full-myeloma samples fold residual nonROI into the dominant ROI.
+5. `Cd8_High` cells are split into CD8 broad subtypes
+   (`Naive_like`, `Early_activated`, `Trans_prolif.`, `Trans_eff.`,
+   `Stem_like`, `Terminally_differentiated`). Cells that do not map
+   to one of those subtypes are dropped.
+
+```{r setup, message=FALSE}
+## Data root = the folder holding data/ and scripts/. Set MM_ROOT, or run from anywhere inside it.
+proj_root <- Sys.getenv("MM_ROOT", unset = "")
+if (!nzchar(proj_root)) {
+  proj_root <- normalizePath(getwd())
+  while (!file.exists(file.path(proj_root, "data", "Sample_Meta.txt")) && dirname(proj_root) != proj_root)
+    proj_root <- dirname(proj_root)
+}
+if (!file.exists(file.path(proj_root, "data", "Sample_Meta.txt")))
+  stop("Data root not found. Set MM_ROOT to the folder that contains data/ and scripts/.")
+.libPaths("/vast/projects/CDFC/rlyu/Projects/Mouse_Myeloma_2025/renvs")
+suppressPackageStartupMessages({
+  library(readr)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(ggpubr)
+  library(hexbin)
+  library(limma)
+  library(sf)
+})
+
+outdir <- file.path(
+  proj_root,
+  "figures",
+  "2026-08-28_hexbin_based_cell_counts_sample_roi_groups"
+)
+dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+min_cells_per_hex <- 10L
+
+roi_assign_root <- file.path(
+  proj_root,
+  "data/04_scider_ROI/per_sample"
+)
+
+## Full-myeloma slides (entire marrow plasma-infiltrated).
+## Residual nonROI cells are reassigned into the dominant ROI.
+full_mm_samples <- c(
+  "BCMA_366",
+  "KLH_367",
+  "KLH_373",
+  "KLH_376"
+)
+
+cd8_subtype_levels <- c(
+  "Naive_like",
+  "Early_activated",
+  "Trans_prolif.",
+  "Trans_eff.",
+  "Stem_like",
+  "Terminally_differentiated"
+)
+
+save_plot_pdf <- function(plot_obj, filename, width, height) {
+  ggplot2::ggsave(
+    filename = file.path(outdir, filename),
+    plot = plot_obj,
+    device = grDevices::cairo_pdf,
+    width = width,
+    height = height,
+    units = "in"
+  )
+}
+
+cohort_display_labels <- c(
+  NT = "NT",
+  Day_3_KLH = "Day 3 KLH",
+  Day_3_BCMA = "Day 3 BCMA",
+  Day_6_KLH = "Day 6 KLH",
+  Day_6_BCMA = "Day 6 BCMA",
+  Day_24_KLH = "Day 24 KLH",
+  Day_24_BCMA = "Day 24 BCMA"
+)
+
+format_celltype_label <- function(x) {
+  out <- gsub("_", " ", x, fixed = TRUE)
+  out <- gsub("Tcells", "T cells", out, fixed = TRUE)
+  out
+}
+
+publication_theme <- function(base_size = 12) {
+  ggplot2::theme_bw(base_size = base_size) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(face = "bold", size = base_size + 2),
+      axis.title = ggplot2::element_text(face = "bold"),
+      axis.text.x = ggplot2::element_text(
+        angle = 30,
+        hjust = 1,
+        vjust = 1
+      ),
+      strip.text = ggplot2::element_text(face = "bold", size = base_size),
+      panel.grid.major.x = ggplot2::element_blank(),
+      panel.grid.minor = ggplot2::element_blank(),
+      legend.title = ggplot2::element_text(face = "bold"),
+      legend.text = ggplot2::element_text(size = base_size - 1)
+    )
+}
+
+load_plasma_gene_roi_assign <- function(roi_assign_root) {
+  assign_files <- list.files(
+    roi_assign_root,
+    pattern = "_roi_assign\\.csv$",
+    recursive = TRUE,
+    full.names = TRUE
+  )
+  if (length(assign_files) == 0L) {
+    stop("No *_roi_assign.csv found under ", roi_assign_root)
+  }
+  dplyr::bind_rows(lapply(assign_files, function(f) {
+    df <- readr::read_csv(f, show_col_types = FALSE, progress = FALSE)
+    roi_cols <- grep("_roi$", names(df), value = TRUE)
+    if (length(roi_cols) != 1L) {
+      stop("Expected exactly one *_roi column in ", f, "; found: ",
+           paste(roi_cols, collapse = ", "))
+    }
+    data.frame(
+      cell_id = as.character(df$cell_id),
+      sample_id_assign = as.character(df$sample_id),
+      roi_raw = df[[roi_cols[[1]]]],
+      roi_slot = roi_cols[[1]],
+      stringsAsFactors = FALSE
+    )
+  })) %>%
+    dplyr::mutate(
+      roi = dplyr::case_when(
+        is.na(.data$roi_raw) ~ NA_character_,
+        as.character(.data$roi_raw) %in% c("None", "none", "NA", "") ~ NA_character_,
+        TRUE ~ as.character(.data$roi_raw)
+      )
+    ) %>%
+    dplyr::select(.data$cell_id, .data$sample_id_assign, .data$roi, .data$roi_slot)
+}
+```
+
+## Load cells, CD4 split, cohort factor
+
+Cell-type labels come from the previous filtered table. The old Plasma+T
+ROI string is stored as `old_plasma_t_roi`; `roi` / `sample_id_roi` are
+replaced by today's plasma-gene assigns.
+
+```{r}
+roi_and_cell_type <- data.table::fread(
+  file.path(
+    proj_root,
+    "data/01_all_cells/cell_annotation_no_T_contaminants.csv"
+  )
+)
+
+cd4_split <- data.table::fread(
+  file.path(
+    proj_root,
+    "data/02_lineages/CD4T_cells/cd4_t_cells_annt.obs.csv"
+  )
+)
+
+cd4_foxp3_neg_id <- cd4_split %>%
+  dplyr::filter(cd4_t_cells_annt_leiden0.3_annot == "Cd4_Foxp3_Neg") %>%
+  dplyr::select(index)
+cd4_foxp3_pos_id <- cd4_split %>%
+  dplyr::filter(cd4_t_cells_annt_leiden0.3_annot == "Cd4_Foxp3_Pos") %>%
+  dplyr::select(index)
+
+roi_and_cell_type$corrected_tier1_t_tier2[
+  roi_and_cell_type$cell_id %in% cd4_foxp3_neg_id$index
+] <- "Cd4_Foxp3_Neg"
+roi_and_cell_type$corrected_tier1_t_tier2[
+  roi_and_cell_type$cell_id %in% cd4_foxp3_pos_id$index
+] <- "Cd4_Foxp3_Pos"
+
+cohort_levels <- c(
+  "NT",
+  "Day_3_KLH", "Day_3_BCMA",
+  "Day_6_KLH", "Day_6_BCMA",
+  "Day_24_KLH", "Day_24_BCMA"
+)
+
+roi_and_cell_type <- roi_and_cell_type %>%
+  dplyr::mutate(
+    Cohort = factor(Cohort, levels = cohort_levels),
+    cell_id = as.character(.data$cell_id)
+  )
+```
+
+```{r}
+## Keep old Plasma+T sample-ROI string (from cell_annotation_no_T_contaminants.csv)
+roi_and_cell_type$old_plasma_t_roi <- paste0(
+  roi_and_cell_type$sample_id, "-ROI_",
+  roi_and_cell_type$roi
+)
+
+new_roi <- load_plasma_gene_roi_assign(roi_assign_root)
+message(
+  "Loaded plasma-gene ROI assigns: ",
+  dplyr::n_distinct(new_roi$sample_id_assign),
+  " samples, ", nrow(new_roi), " cells"
+)
+message("ROI slot name(s): ", paste(unique(new_roi$roi_slot), collapse = ", "))
+
+samples_with_new_roi <- sort(unique(new_roi$sample_id_assign))
+samples_in_annot <- sort(unique(as.character(roi_and_cell_type$sample_id)))
+missing_assign <- setdiff(samples_in_annot, samples_with_new_roi)
+extra_assign <- setdiff(samples_with_new_roi, samples_in_annot)
+if (length(missing_assign) > 0L) {
+  message(
+    "Samples missing new ROI assign — all cells labelled nonROI: ",
+    paste(missing_assign, collapse = ", ")
+  )
+}
+if (length(extra_assign) > 0L) {
+  message(
+    "Samples with ROI assign but not in annotation table: ",
+    paste(extra_assign, collapse = ", ")
+  )
+}
+
+## Replace roi with today's plasma-gene labels (NA = nonROI)
+roi_and_cell_type <- roi_and_cell_type %>%
+  dplyr::select(-dplyr::any_of("roi")) %>%
+  dplyr::left_join(
+    new_roi %>% dplyr::select(.data$cell_id, .data$roi),
+    by = "cell_id"
+  )
+
+## Full-mm: fold residual nonROI cells into the sample's dominant ROI id
+full_mm_present <- intersect(
+  full_mm_samples,
+  unique(as.character(roi_and_cell_type$sample_id))
+)
+if (length(full_mm_present) > 0L) {
+  message(
+    "Reassigning nonROI -> dominant ROI for full_mm samples: ",
+    paste(full_mm_present, collapse = ", ")
+  )
+  dominant_roi <- roi_and_cell_type %>%
+    dplyr::filter(
+      .data$sample_id %in% full_mm_present,
+      !is.na(.data$roi)
+    ) %>%
+    dplyr::count(.data$sample_id, .data$roi, name = "n") %>%
+    dplyr::group_by(.data$sample_id) %>%
+    dplyr::slice_max(order_by = .data$n, n = 1L, with_ties = FALSE) %>%
+    dplyr::ungroup() %>%
+    dplyr::select(.data$sample_id, roi_dom = .data$roi)
+
+  n_reassign_before <- roi_and_cell_type %>%
+    dplyr::filter(.data$sample_id %in% full_mm_present, is.na(.data$roi)) %>%
+    nrow()
+
+  roi_and_cell_type <- roi_and_cell_type %>%
+    dplyr::left_join(dominant_roi, by = "sample_id") %>%
+    dplyr::mutate(
+      roi = dplyr::if_else(
+        .data$sample_id %in% full_mm_present & is.na(.data$roi),
+        dplyr::coalesce(.data$roi_dom, "1"),
+        .data$roi
+      )
+    ) %>%
+    dplyr::select(-.data$roi_dom)
+
+  message("Reassigned nonROI cells in full_mm samples: ", n_reassign_before)
+}
+
+## Today's plasma-gene sample-ROI string
+roi_and_cell_type$sample_id_roi <- paste0(
+  roi_and_cell_type$sample_id, "-ROI_",
+  roi_and_cell_type$roi
+)
+
+table(roi_and_cell_type$corrected_tier1_t_tier2)
+table(is.na(roi_and_cell_type$roi), useNA = "ifany")
+```
+
+## Stroma new labels
+
+```{r}
+stroma_new_labels <- data.table::fread(
+  file.path(
+    proj_root,
+    "data/02_lineages/Stromal_cells/20260511_stroma_types_fixed_msc_plasma.csv"
+  )
+)
+stroma_new_labels$Cohort <- factor(
+  stroma_new_labels$Cohort,
+  levels = cohort_levels
+)
+if (!("cell_id" %in% colnames(stroma_new_labels))) {
+  stop("Expected `cell_id` column in stroma_new_labels.")
+}
+if (!("cell_id" %in% colnames(roi_and_cell_type))) {
+  stop("Expected `cell_id` column in roi_and_cell_type.")
+}
+
+stroma_label_col <- "stromal_cells_leiden1_annot_msc_plasma_fixed"
+```
+
+```{r}
+table(stroma_new_labels$stromal_cells_leiden1_annot_msc_plasma_fixed)
+```
+
+### Filter Invalid MSC from roi_and_cell_type
+
+```{r}
+dim(roi_and_cell_type)
+stroma_new_labels <- stroma_new_labels[!duplicated(stroma_new_labels$cell_id), ]
+invalid_msc_ids <- stroma_new_labels$cell_id[
+  stroma_new_labels[[stroma_label_col]] == "Invalid_MSC"
+]
+roi_and_cell_type <- roi_and_cell_type[
+  !(roi_and_cell_type$cell_id %in% invalid_msc_ids),
+]
+stroma_new_labels <- stroma_new_labels[
+  stroma_new_labels[[stroma_label_col]] != "Invalid_MSC", ]
+
+roi_and_cell_type$corrected_tier1_t_tier2[match(
+  stroma_new_labels$cell_id,
+  roi_and_cell_type$cell_id
+)] <- stroma_new_labels$stromal_cells_leiden1_annot_msc_plasma_fixed
+
+table(roi_and_cell_type$corrected_tier1_t_tier2)
+```
+
+## CD8T cells new labels
+
+Replace `Cd8_High` with broad subtypes from
+`cd8t_cells_reclustered_excl2_9.obs.csv` (same mapping as
+`2026-08-28_quasi_bin_fig_cd8_broad_types.Rmd`). `Cd8_High` cells
+with missing / Muscle / other subtype labels are dropped.
+
+```{r}
+cd8_df <- read.csv(
+  file.path(
+    proj_root,
+    "data/02_lineages/CD8T_cells/cd8t_cells_reclustered_excl2_9.obs.csv"
+  )
+)
+table(cd8_df$cd8t_cells_broad)
+
+cd8_lab <- as.character(
+  cd8_df$cd8t_cells_broad[match(roi_and_cell_type$cell_id, cd8_df$index)]
+)
+is_cd8_high <- roi_and_cell_type$corrected_tier1_t_tier2 == "Cd8_High"
+use_subtype <- is_cd8_high & !is.na(cd8_lab) & cd8_lab %in% cd8_subtype_levels
+drop_cd8 <- is_cd8_high & !use_subtype
+n_cd8_remap <- sum(use_subtype)
+n_cd8_drop <- sum(drop_cd8)
+
+roi_and_cell_type$corrected_tier1_t_tier2[use_subtype] <- cd8_lab[use_subtype]
+roi_and_cell_type <- roi_and_cell_type[!drop_cd8, ]
+
+message(
+  "Cd8_High remapped to subtypes: ", n_cd8_remap,
+  "; Cd8_High dropped (no subtype in cd8_subtype_levels): ", n_cd8_drop
+)
+stopifnot(!any(roi_and_cell_type$corrected_tier1_t_tier2 == "Cd8_High", na.rm = TRUE))
+table(roi_and_cell_type$corrected_tier1_t_tier2)
+```
+
+## Using sciderHex for count cells
+
+### Include Osteo-niche-4
+
+```{r}
+isBM_assigned <- data.table::fread(
+  file.path(proj_root, "data/all_samples.isBM.assigned.hex.csv")
+)
+
+head(isBM_assigned)
+table(isBM_assigned$is_BM, useNA = "ifany")
+
+isBM_assigned$sample_id <- isBM_assigned$SampleID
+stopifnot(sum(isBM_assigned$seurat_clusters == '4' ) > 0)
+isBM_assigned$is_BM[isBM_assigned$seurat_clusters == '4'] <- "BM"
+# after assigning 4
+
+table(isBM_assigned$is_BM, useNA = "ifany")
+
+required_cell_cols <- c("sample_id", "x_centroid", "y_centroid")
+required_hex_cols <- c("sample_id", "x_grid", "y_grid", "node", "is_BM")
+
+if (!all(required_cell_cols %in% colnames(roi_and_cell_type))) {
+  stop("roi_and_cell_type is missing required columns for hex assignment.")
+}
+if (!all(required_hex_cols %in% colnames(isBM_assigned))) {
+  stop("isBM_assigned is missing required columns for hex assignment.")
+}
+
+assign_cells_to_isBM_hex <- function(cell_df, hex_df) {
+  split_cells <- split(cell_df, cell_df$sample_id)
+  split_hex <- split(hex_df, hex_df$sample_id)
+
+  out <- lapply(names(split_cells), function(sid) {
+    cell_dat <- split_cells[[sid]]
+    hex_dat <- split_hex[[sid]]
+
+    if (is.null(hex_dat) || nrow(hex_dat) == 0L) {
+      cell_dat$is_BM <- NA_character_
+      cell_dat$nearest_hex_node <- NA_character_
+      return(cell_dat)
+    }
+
+    cell_sf <- sf::st_as_sf(
+      cell_dat,
+      coords = c("x_centroid", "y_centroid"),
+      remove = FALSE
+    )
+    hex_sf <- sf::st_as_sf(
+      hex_dat,
+      coords = c("x_grid", "y_grid"),
+      remove = FALSE
+    )
+    nearest_idx <- sf::st_nearest_feature(cell_sf, hex_sf)
+
+    cell_dat$is_BM <- hex_dat$is_BM[nearest_idx]
+    cell_dat$nearest_hex_node <- hex_dat$node[nearest_idx]
+    cell_dat
+  })
+
+  dplyr::bind_rows(out)
+}
+
+roi_and_cell_type <- assign_cells_to_isBM_hex(
+  roi_and_cell_type,
+  isBM_assigned
+)
+table(roi_and_cell_type$is_BM, useNA = "ifany")
+```
+
+```{r, fig.width=12, fig.height=14}
+roi_and_cell_type %>% dplyr::sample_frac(0.05) %>% ggplot() +
+  geom_point(mapping = aes(x = x_centroid, y = y_centroid, color = is_BM), 
+             size = 0.1) +
+  facet_wrap(. ~ sample_id) +
+  scale_y_reverse()
+```
+
+## Filter nonBM cells
+
+```{r}
+file.path(outdir, "cell_annotation_roi_hex.csv")
+
+data.table::fwrite(
+  roi_and_cell_type,
+  file.path(outdir, "cell_annotation_roi_hex.csv")
+)
+
+```
+
+```{r}
+roi_and_cell_type_BM_only <- roi_and_cell_type %>% dplyr::filter(is_BM == "BM")
+```
+
+```{r, fig.width=12, fig.height=14}
+roi_and_cell_type_BM_only %>% dplyr::sample_frac(0.05) %>% ggplot() +
+  geom_point(mapping = aes(x = x_centroid, y = y_centroid, 
+                           color = as.character(roi)), size = 0.1) +
+  facet_wrap(. ~ sample_id) +
+  scale_y_reverse()
+```
+
+## Hex bin cell counts in BM and sample-specific ROI labeling
+
+Hexes are labelled with today's plasma-gene `sample_id_roi`
+(not `old_plasma_t_roi`).
+
+```{r}
+hex_bin_cell_count <- roi_and_cell_type_BM_only %>%
+  dplyr::group_by(sample_id, nearest_hex_node) %>%
+  dplyr::summarise(
+    n_roi_cells = sum(!is.na(roi)),
+    n_none_roi_cells = sum(is.na(roi)),
+    n_total_cells = dplyr::n(),
+    n_sample_roi_groups = dplyr::n_distinct(
+      sample_id_roi[!is.na(roi) & !is.na(sample_id_roi)]
+    ),
+    sample_id_roi_single = dplyr::first(
+      unique(sample_id_roi[!is.na(roi) & !is.na(sample_id_roi)]),
+      default = NA_character_
+    ),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    unique_hex_id = paste0(sample_id, "_", nearest_hex_node)
+  ) %>%
+  dplyr::left_join(
+    roi_and_cell_type %>%
+      dplyr::select(sample_id, Cohort) %>%
+      dplyr::distinct(),
+    by = "sample_id"
+  ) %>%
+  dplyr::mutate(
+    isROI_Bin = dplyr::case_when(
+      as.character(.data$Cohort) == "NT" ~ "NT_whole",
+      .data$n_roi_cells == 0 ~ "none_Roi",
+      .data$n_sample_roi_groups == 1 ~ .data$sample_id_roi_single,
+      TRUE ~ "mixed"
+    )
+  )
+
+hex_bin_cell_count_filter <- hex_bin_cell_count %>%
+  dplyr::filter(n_total_cells >= min_cells_per_hex)
+
+table(hex_bin_cell_count$isROI_Bin, useNA = "ifany")
+```
+
+```{r}
+isBM_assigned$unique_hex_id <- paste0(isBM_assigned$sample_id, "_", isBM_assigned$node)
+isBM_assigned$filtered <- "No"
+isBM_assigned$filtered[!isBM_assigned$unique_hex_id %in% hex_bin_cell_count_filter$unique_hex_id] <- "Yes"
+```
+
+```{r, fig.width=12, fig.height=12}
+isBM_assigned %>% dplyr::filter(is_BM == "BM") %>%
+  ggplot() +
+  geom_point(mapping = aes(x = x_grid, y = y_grid, color = filtered), size = 0.1) +
+  facet_wrap(. ~ sample_id)
+```
+
+```{r}
+hex_isROI_map <- hex_bin_cell_count %>%
+  dplyr::select(unique_hex_id, isROI_Bin)
+
+nt_samples <- roi_and_cell_type %>%
+  dplyr::select(sample_id, Cohort) %>%
+  dplyr::distinct() %>%
+  dplyr::filter(as.character(.data$Cohort) == "NT") %>%
+  dplyr::pull(.data$sample_id)
+
+isBM_assigned <- isBM_assigned %>%
+  dplyr::left_join(hex_isROI_map, by = "unique_hex_id") %>%
+  dplyr::mutate(
+    isROI_Bin = dplyr::case_when(
+      .data$isROI_Bin == "Unknown" & .data$sample_id %in% nt_samples ~ "NT_whole",
+      .data$isROI_Bin == "Unknown" ~ "unassigned",
+      TRUE ~ .data$isROI_Bin
+    )
+  )
+
+head(isBM_assigned)
+```
+
+Save a per bin, ROI label; Bin cluster label
+
+
+```{r, fig.width=12, fig.height=12}
+isBM_assigned %>% dplyr::filter(is_BM == "BM") %>%
+  ggplot() +
+  geom_point(mapping = aes(x = x_grid, y = y_grid, 
+                           color = isROI_Bin), 
+             size = 0.1) +
+  facet_wrap(. ~ sample_id)+theme(legend.position = 'None')
+```
+
+## Count cell types in each valid BM hex bin
+
+```{r}
+valid_hex_ids <- hex_bin_cell_count %>%
+  dplyr::filter(n_total_cells >= min_cells_per_hex) %>%
+  dplyr::pull(unique_hex_id)
+
+roi_and_cell_type_BM_filtered <- roi_and_cell_type %>%
+  dplyr::filter(is_BM == "BM") %>%
+  dplyr::mutate(unique_hex_id = paste0(sample_id, "_", nearest_hex_node)) %>%
+  dplyr::filter(unique_hex_id %in% valid_hex_ids)
+
+hex_celltype_counts_long <- roi_and_cell_type_BM_filtered %>%
+  dplyr::group_by(
+    sample_id,
+    nearest_hex_node,
+    unique_hex_id,
+    corrected_tier1_t_tier2
+  ) %>%
+  dplyr::summarise(n_cells = dplyr::n(), .groups = "drop")
+
+hex_celltype_counts_wide <- hex_celltype_counts_long %>%
+  tidyr::pivot_wider(
+    names_from = corrected_tier1_t_tier2,
+    values_from = n_cells,
+    values_fill = 0
+  )
+
+hex_filter_qc <- dplyr::tibble(
+  metric = c(
+    "n_cells_before_filter",
+    "n_cells_after_filter",
+    "n_hex_bins_before_filter",
+    "n_hex_bins_after_filter"
+  ),
+  value = c(
+    nrow(roi_and_cell_type %>% dplyr::filter(is_BM == "BM")),
+    nrow(roi_and_cell_type_BM_filtered),
+    dplyr::n_distinct(roi_and_cell_type %>%
+      dplyr::filter(is_BM == "BM") %>%
+      dplyr::mutate(unique_hex_id = paste0(sample_id, "_", nearest_hex_node)) %>%
+      dplyr::pull(unique_hex_id)),
+    dplyr::n_distinct(roi_and_cell_type_BM_filtered$unique_hex_id)
+  )
+)
+
+hex_filter_qc
+
+hex_celltype_counts_long <- hex_celltype_counts_wide %>%
+  tidyr::pivot_longer(
+    cols = -c(sample_id, nearest_hex_node, unique_hex_id),
+    names_to = "cell_type",
+    values_to = "n_cells"
+  )
+```
+
+```{r}
+sample_cohort_map <- roi_and_cell_type %>%
+  dplyr::select(sample_id, Cohort) %>%
+  dplyr::distinct()
+
+hex_meta_map <- hex_bin_cell_count %>%
+  dplyr::select(unique_hex_id, isROI_Bin) %>%
+  dplyr::mutate(
+    hex_region = dplyr::case_when(
+      .data$isROI_Bin == "NT_whole" ~ "NT_whole",
+      .data$isROI_Bin %in% c("none_Roi", "nonROI", "nonroi") ~ "nonROI",
+      grepl("-ROI_", .data$isROI_Bin) ~ "ROI",
+      TRUE ~ "mixed"
+    )
+  )
+
+hex_celltype_counts_long <- hex_celltype_counts_long %>%
+  dplyr::left_join(hex_meta_map, by = "unique_hex_id") %>%
+  dplyr::left_join(sample_cohort_map, by = "sample_id")
+
+hex_celltype_roi_mean <- hex_celltype_counts_long %>%
+  dplyr::filter(.data$hex_region %in% c("ROI", "NT_whole")) %>%
+  dplyr::group_by(.data$Cohort, .data$sample_id, .data$isROI_Bin, .data$cell_type) %>%
+  dplyr::summarise(
+    n_hex_bins = dplyr::n_distinct(.data$unique_hex_id),
+    mean_n_cells = mean(.data$n_cells, na.rm = TRUE),
+    n_cells = sum(.data$n_cells, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    roi_group = .data$isROI_Bin,
+    Cohort = factor(as.character(.data$Cohort), levels = cohort_levels)
+  )
+
+head(hex_celltype_roi_mean)
+```
+
+```{r}
+hex_celltype_region_mean <- dplyr::bind_rows(
+  hex_celltype_roi_mean %>%
+    dplyr::mutate(
+      hex_region_plot = "ROI",
+      point_unit = .data$roi_group
+    ) %>%
+    dplyr::select(
+      .data$Cohort, .data$sample_id, .data$cell_type,
+      .data$n_cells, .data$n_hex_bins, .data$mean_n_cells,
+      .data$hex_region_plot, .data$point_unit
+    ),
+  hex_celltype_counts_long %>%
+    dplyr::filter(.data$hex_region == "nonROI") %>%
+    dplyr::group_by(.data$Cohort, .data$sample_id, .data$cell_type) %>%
+    dplyr::summarise(
+      n_hex_bins = dplyr::n_distinct(.data$unique_hex_id),
+      mean_n_cells = mean(.data$n_cells, na.rm = TRUE),
+      n_cells = sum(.data$n_cells, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    dplyr::mutate(
+      hex_region_plot = "nonROI",
+      point_unit = .data$sample_id
+    ) %>%
+    dplyr::select(
+      .data$Cohort, .data$sample_id, .data$cell_type,
+      .data$n_cells, .data$n_hex_bins, .data$mean_n_cells,
+      .data$hex_region_plot, .data$point_unit
+    )
+) %>%
+  dplyr::group_by(
+    .data$Cohort, .data$sample_id, .data$cell_type,
+    .data$hex_region_plot, .data$point_unit
+  ) %>%
+  dplyr::summarise(
+    n_cells = dplyr::first(.data$n_cells),
+    n_hex_bins = dplyr::first(.data$n_hex_bins),
+    mean_n_cells = dplyr::first(.data$mean_n_cells),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    hex_region_plot = factor(.data$hex_region_plot, levels = c("nonROI", "ROI")),
+    Cohort = factor(as.character(.data$Cohort), levels = cohort_levels)
+  )
+
+head(hex_celltype_region_mean)
+```
+
+```{r,fig.height=14,fig.width=6}
+hex_celltype_region_mean %>%
+  dplyr::select(-.data$n_cells) %>%
+  tidyr::pivot_wider(names_from = cell_type, values_from = mean_n_cells) %>%
+  ggplot()+geom_point(mapping=aes(x = Vessel, y=`Plasma cells`,
+                                  color=hex_region_plot),
+                      size=7,alpha=0.6)+
+  facet_wrap(~Cohort,ncol=1)+
+  theme_bw(base_size = 12)
+
+hex_celltype_region_mean %>%
+  dplyr::select(-.data$n_cells) %>%
+  tidyr::pivot_wider(names_from = cell_type, values_from = mean_n_cells) %>%
+  ggplot()+geom_point(mapping=aes(x = Lepr_MSC, y=`Plasma cells`,
+                                  color=hex_region_plot),
+                      size=7,alpha=0.6)+
+  facet_wrap(~Cohort,ncol=1)+
+  theme_bw(base_size = 12)
+```
+
+
+```{r}
+color_df <- read.csv(file.path(proj_root, "data/grand_color_table.csv"))
+color_dict <- color_df$hex_code
+names(color_dict) <- color_df$label_name
+```
+
+```{r, fig.width=18, fig.height=8}
+p_sample_mean_roi <- hex_celltype_roi_mean %>%
+  dplyr::filter(!is.na(.data$roi_group)) %>%
+  ggplot(aes(x = Cohort, y = mean_n_cells, fill = Cohort)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_point(
+    aes(color = Cohort),
+    position = position_jitter(width = 0.15, height = 0),
+    alpha = 0.7,
+    size = 1.2
+  ) +
+  facet_wrap(
+    ~cell_type,
+    scales = "free_y",
+    labeller = ggplot2::labeller(cell_type = format_celltype_label)
+  ) +
+  scale_fill_manual(values = color_dict) +
+  scale_color_manual(values = color_dict, guide = "none") +
+  scale_x_discrete(labels = cohort_display_labels) +
+  labs(
+    title = "ROI-level mean cell counts per hex bin",
+    x = "Cohort",
+    y = "Mean cells per hex (within sample ROI)"
+  ) +
+  publication_theme(base_size = 12) +
+  theme(
+    legend.position = "none"
+  )
+
+p_sample_mean_roi
+
+plot_df_roi <- hex_celltype_roi_mean %>%
+  dplyr::filter(!is.na(.data$roi_group))
+readr::write_csv(
+  plot_df_roi,
+  file.path(outdir, "hex_celltype_roi_level_mean_counts_roi_boxplot.data.csv")
+)
+
+save_plot_pdf(
+  p_sample_mean_roi,
+  "hex_celltype_roi_level_mean_counts_roi_boxplot.pdf",
+  width = 18,
+  height = 8
+)
+```
+
+```{r, fig.width=18, fig.height=8}
+p_sample_mean_nonroi <- hex_celltype_region_mean %>%
+  dplyr::filter(.data$hex_region_plot == "nonROI" | .data$Cohort == "NT") %>%
+  ggplot(aes(x = Cohort, y = mean_n_cells, fill = Cohort)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_point(
+    aes(color = Cohort),
+    position = position_jitter(width = 0.15, height = 0),
+    alpha = 0.7,
+    size = 1.2
+  ) +
+  facet_wrap(
+    ~cell_type,
+    scales = "free_y",
+    labeller = ggplot2::labeller(cell_type = format_celltype_label)
+  ) +
+  scale_fill_manual(values = color_dict) +
+  scale_color_manual(values = color_dict, guide = "none") +
+  scale_x_discrete(labels = cohort_display_labels) +
+  labs(
+    title = "Non-ROI mean cell counts per hex bin",
+    x = "Cohort",
+    y = "Mean cells per hex (within sample nonROI)"
+  ) +
+  publication_theme(base_size = 12) +
+  theme(
+    legend.position = "none"
+  )
+
+p_sample_mean_nonroi
+
+plot_df_nonroi <- hex_celltype_region_mean %>%
+  dplyr::filter(.data$hex_region_plot == "nonROI" | .data$Cohort == "NT")
+readr::write_csv(
+  plot_df_nonroi,
+  file.path(outdir, "hex_celltype_region_level_mean_counts_nonroi_boxplot.data.csv")
+)
+
+save_plot_pdf(
+  p_sample_mean_nonroi,
+  "hex_celltype_region_level_mean_counts_nonroi_boxplot.pdf",
+  width = 18,
+  height = 8
+)
+```
+
+```{r, fig.width=18, fig.height=8}
+p_sample_mean_roi_nonroi <- hex_celltype_region_mean %>%
+  ggplot(aes(x = Cohort, y = mean_n_cells, fill = hex_region_plot)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_point(
+    aes(color = hex_region_plot),
+    position = position_jitter(width = 0.15, height = 0),
+    alpha = 0.7,
+    size = 1.2
+  ) +
+  facet_wrap(
+    ~cell_type,
+    scales = "free_y",
+    labeller = ggplot2::labeller(cell_type = format_celltype_label)
+  ) +
+  scale_fill_manual(
+    values = c(nonROI = "#4E79A7", ROI = "#E15759"),
+    labels = c(nonROI = "Non-ROI", ROI = "ROI")
+  ) +
+  scale_color_manual(
+    values = c(nonROI = "#4E79A7", ROI = "#E15759"),
+    labels = c(nonROI = "Non-ROI", ROI = "ROI")
+  ) +
+  scale_x_discrete(labels = cohort_display_labels) +
+  labs(
+    title = "Region-level mean cell counts per hex bin",
+    x = "Cohort",
+    y = "Mean cells per hex (within sample region)",
+    fill = "Region",
+    color = "Region"
+  ) +
+  publication_theme(base_size = 12) +
+  theme(
+    legend.position = "bottom"
+  )
+
+p_sample_mean_roi_nonroi
+
+plot_df_roi_nonroi <- hex_celltype_region_mean
+readr::write_csv(
+  plot_df_roi_nonroi,
+  file.path(outdir, "hex_celltype_region_level_mean_counts_roi_vs_nonroi_boxplot.data.csv")
+)
+
+save_plot_pdf(
+  p_sample_mean_roi_nonroi,
+  "hex_celltype_region_level_mean_counts_roi_vs_nonroi_boxplot.pdf",
+  width = 18,
+  height = 8
+)
+```

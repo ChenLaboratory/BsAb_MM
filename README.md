@@ -1,11 +1,15 @@
 # Bispecific antibody therapy in multiple myeloma
 
 This repository contains the code to reproduce the analysis in the following
-paper:<br>
+unpublished manuscript:<br>
 <br>
-**In situ visualization of bispecific antibody therapy in multiple myeloma**<br>
+**In situ visualization of multiple myeloma bone marrow microenvironments during bispecific antibody therapy**<br>
 <br>
-Jeremy Er, Ruqian Lyu, ..., Yunshun Chen, and Edwin D Hawkins
+Jeremy Er<sup>1,2,3,&#36;,&#42;</sup>, Ruqian Lyu<sup>1,2,&#36;</sup>, Raymond K.H. Yip<sup>1,2</sup>, Amanda Light<sup>1,2</sup>, Joel Rimes<sup>1,2</sup>, Georgia K. Atkin-Smith<sup>1,2</sup>, Nicole Saw<sup>2,4</sup>, Dominik Schienstock<sup>5</sup>, Scott Mueller<sup>2,6</sup>, Emma C. Watson<sup>1</sup>, Pradeep Rajasekhar<sup>1</sup>, Kelly Rogers<sup>1,2</sup>, Ellen Tsui<sup>1</sup>, Mark Dowling<sup>2,3,7</sup>, Ian A. Parish<sup>2,4</sup>, Simon Harrison<sup>3,7</sup>, Yunshun Chen<sup>1,2,#,&#42;</sup> and Edwin D. Hawkins<sup>1,2,#,&#42;</sup><br>
+<br>
+<sup>&#36;</sup>These authors contributed equally.
+<sup>#</sup>These authors jointly supervised this work.
+<sup>&#42;</sup>Corresponding authors.
 
 # Data and scripts
 
@@ -35,9 +39,6 @@ git clone https://github.com/ChenLaboratory/BsAb_MM.git
 cd BsAb_MM
 tar -xzf /path/to/mm2025_data.tar.gz
 ```
-
-To check the download, the SHA-256 of `mm2025_data.tar.gz` is `36edac5925c292654fc0d74666b94d9e7bb3ec0a2d78f50c2d3ffd3213d2ee67` (`sha256sum mm2025_data.tar.gz`).
-
 ---
 
 ## Sample and cohort naming
